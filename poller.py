@@ -23,7 +23,9 @@ Watcher Jarvis подхватывает pending job и запускает аге
   - move → in_progress     → executor  (возврат в работу)
   - comment                → участник {author, assignee}, который НЕ автор комментария
 Привязка проекта к топику живёт В САМОМ mxBoard, не в конфиге: описание проекта
-(`description`) целиком = thread_id топика Telegram. Поллер лениво строит карту
+(`description`) имеет вид `<путь к репозиторию>|<thread_id>`, например
+`/home/user/projects/myproject|9411`. Путь нужен исполнителю (по нему он
+понимает, где лежит код), число после `|` — нам. Поллер лениво строит карту
 `project.key -> thread_id` из GET /projects и обновляет её, когда встречает
 незнакомый ключ. Поэтому новый проект (или исправленное описание) подхватывается
 БЕЗ рестарта службы — достаточно отредактировать описание в UI mxBoard.
@@ -139,11 +141,22 @@ _last_refresh: float = 0.0
 
 
 def parse_thread(description: str) -> int:
-    """Описание целиком = thread_id. Мусор/пусто/не число → 0 (нет привязки)."""
-    raw = (description or "").strip()
+    """
+    Описание проекта = `<путь к репозиторию>|<thread_id>`, например
+    `/home/user/projects/myproject|9411`. Путь нужен исполнителю (без него
+    работать негде — knowledge-base/manager/task-workflow.md), номер топика — нам.
+
+    Разделитель `|`, а не `:`: двоеточие уже встречается внутри значений
+    (`git@github.com:ShevArtV/mxboard.git`), и парсинг стал бы неоднозначным.
+
+    Нет `|`, пусто, не число → 0 (привязки нет → эскалация Менеджеру).
+    """
+    tail = (description or "").rsplit("|", 1)[-1].strip()
     # Только положительное целое: thread_id в Telegram всегда > 0, а отрицательное
     # почти наверняка вписанный по ошибке chat_id — такому лучше уйти в алерт.
-    return int(raw) if re.fullmatch(r"\d+", raw) and int(raw) > 0 else 0
+    if "|" not in (description or "") or not re.fullmatch(r"\d+", tail):
+        return 0
+    return int(tail) if int(tail) > 0 else 0
 
 
 def refresh_projects(cfg: dict) -> None:
