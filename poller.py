@@ -22,9 +22,16 @@ Watcher Jarvis подхватывает pending job и запускает аге
   - move → review          → manager   (код-ревью; вернуть в in_progress при правках)
   - move → in_progress     → executor  (возврат в работу)
   - comment                → участник {author, assignee}, который НЕ автор комментария
-Роль → thread_id топика берётся из привязки проекта (project → топики). executor и
-manager могут указывать на ОДИН thread_id (единый топик проекта, роль в тексте) или
-на разные.
+Привязка проекта к топику живёт В САМОМ mxBoard, не в конфиге: описание проекта
+(`description`) целиком = thread_id топика Telegram. Поллер лениво строит карту
+`project.key -> thread_id` из GET /projects и обновляет её, когда встречает
+незнакомый ключ. Поэтому новый проект (или исправленное описание) подхватывается
+БЕЗ рестарта службы — достаточно отредактировать описание в UI mxBoard.
+Роли executor/manager идут в один топик проекта, различаясь текстом-триггером.
+
+Если привязки нет ни в карте, ни после обновления — событие не теряется молча:
+поллер ставит job в топик Менеджера с ev_id/project_key/num/action, чтобы можно
+было заполнить описание и при необходимости переиграть событие вручную.
 
 Идемпотентность: курсор (id последнего обработанного события журнала) хранится в
 state_file и продвигается после каждого события. Один и тот же лог не порождает двух
@@ -35,6 +42,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -101,34 +109,83 @@ def write_cursor(cfg: dict, cursor: int) -> None:
     os.replace(tmp, p)
 
 
-def fetch_events(cfg: dict, since: int) -> dict:
-    base = cfg["rest_url"]
-    limit = int(cfg.get("batch_limit", 100))
+def rest_get(cfg: dict, path: str, **params) -> dict:
+    """GET к REST mxBoard. Возвращает data; бросает при HTTP/логической ошибке."""
     # ?path= — фолбэк-маршрутизация rest.php (не зависит от PATH_INFO хостинга).
-    url = base + "?" + urllib.parse.urlencode({"path": "events", "since": since, "limit": limit})
+    url = cfg["rest_url"] + "?" + urllib.parse.urlencode({"path": path, **params})
     req = urllib.request.Request(url, headers={
         "Authorization": "Bearer " + cfg["rest_token"],
         "Accept": "application/json",
     })
-    timeout = int(cfg.get("http_timeout", 20))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=int(cfg.get("http_timeout", 20))) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     if not body.get("success"):
-        raise RuntimeError("REST events error: " + str(body.get("message")))
-    return body.get("data") or {"events": [], "cursor": since}
+        raise RuntimeError(f"REST {path} error: " + str(body.get("message")))
+    return body.get("data")
 
 
-def project_cfg(cfg: dict, project_key: str) -> dict | None:
-    return (cfg.get("projects") or {}).get(project_key)
+def fetch_events(cfg: dict, since: int) -> dict:
+    data = rest_get(cfg, "events", since=since, limit=int(cfg.get("batch_limit", 100)))
+    return data or {"events": [], "cursor": since}
 
 
-def thread_for_role(pcfg: dict, role: str) -> int:
-    # Модель «один топик на проект»: задан общий thread — обе роли идут в него.
-    # Модель «два топика»: заданы executor_thread / manager_thread раздельно (приоритетнее).
-    specific = int(pcfg.get(f"{role}_thread", 0) or 0)
-    if specific:
-        return specific
-    return int(pcfg.get("thread", 0) or 0)
+# ── Карта project.key → thread_id ───────────────────────────────────────────────
+# Источник истины — описание проекта в mxBoard. Живёт в памяти процесса и
+# обновляется лениво: только когда встретился незнакомый ключ (и не чаще
+# projects_refresh_min_interval). Никакого [projects.*] в конфиге больше нет.
+
+_project_threads: dict[str, int] = {}
+_last_refresh: float = 0.0
+
+
+def parse_thread(description: str) -> int:
+    """Описание целиком = thread_id. Мусор/пусто/не число → 0 (нет привязки)."""
+    raw = (description or "").strip()
+    # Только положительное целое: thread_id в Telegram всегда > 0, а отрицательное
+    # почти наверняка вписанный по ошибке chat_id — такому лучше уйти в алерт.
+    return int(raw) if re.fullmatch(r"\d+", raw) and int(raw) > 0 else 0
+
+
+def refresh_projects(cfg: dict) -> None:
+    """Перечитать /projects в карту. Бросает наверх — вызывающий решает, что делать."""
+    global _last_refresh
+    _last_refresh = time.monotonic()
+    fresh: dict[str, int] = {}
+    for p in rest_get(cfg, "projects") or []:
+        thread = parse_thread(str(p.get("description") or ""))
+        if thread:
+            fresh[str(p.get("key") or "")] = thread
+    _project_threads.clear()
+    _project_threads.update(fresh)
+    log(f"карта проектов обновлена: {len(fresh)} привязок ({', '.join(sorted(fresh)) or '—'})")
+
+
+def resolve_thread(cfg: dict, project_key: str) -> tuple[int, str]:
+    """
+    thread_id проекта. Возврат (thread, reason): reason '' — нашли,
+    'unmapped' — привязки нет, 'rest_error' — /projects недоступен (НЕ вина проекта,
+    поэтому Менеджера таким не будим).
+    """
+    age = time.monotonic() - _last_refresh
+    thread = _project_threads.get(project_key, 0)
+    # Карта свежая и ключ найден — ничего не делаем. TTL нужен для случая «топик у уже
+    # привязанного проекта ПОМЕНЯЛИ»: промаха не будет, и без протухания карта
+    # держала бы старый thread до рестарта службы.
+    if thread and age < int(cfg.get("projects_ttl", 300)):
+        return thread, ""
+
+    if not thread and age < int(cfg.get("projects_refresh_min_interval", 60)):
+        return 0, "unmapped"
+
+    try:
+        refresh_projects(cfg)
+    except Exception as exc:  # noqa: BLE001 — сеть/токен: карта в памяти продолжает работать
+        log(f"не удалось обновить карту проектов: {exc}")
+        # Протухшая, но валидная привязка лучше пропущенного события.
+        return (thread, "") if thread else (0, "rest_error")
+
+    thread = _project_threads.get(project_key, 0)
+    return (thread, "") if thread else (0, "unmapped")
 
 
 def compose_text(cfg: dict, role: str, event: dict) -> str:
@@ -169,52 +226,29 @@ def compose_text(cfg: dict, role: str, event: dict) -> str:
     return f"Событие «{action}» по задаче {tag} «{title}»."
 
 
-def targets_for_event(cfg: dict, rules: dict, event: dict) -> list[tuple[int, str]]:
+def targets_for_event(cfg: dict, rules: dict, event: dict, thread: int) -> list[tuple[int, str]]:
     """
-    Список (thread_id, text) для события. Пусто — событие не маршрутизируется
-    (нет проекта в конфиге, стадия без правила, некому слать).
+    Список (thread_id, text) для события в уже известном топике проекта. Пусто —
+    событие не требует уведомления (стадия без правила, комментарий сам себе).
     """
-    pcfg = project_cfg(cfg, event.get("project_key") or "")
-    if not pcfg:
-        return []
-
     action = event.get("action")
-    out: list[tuple[int, str]] = []
 
     if action == "create":
         role = rules.get("create")
-        thread = thread_for_role(pcfg, role) if role else 0
-        if thread:
-            out.append((thread, compose_text(cfg, role, event)))
-        return out
+        return [(thread, compose_text(cfg, role, event))] if role else []
 
     if action == "move":
-        to = event.get("to") or ""
-        role = rules.get(to)
-        if not role:
-            return []
-        thread = thread_for_role(pcfg, role)
-        if thread:
-            out.append((thread, compose_text(cfg, role, event)))
-        return out
+        role = rules.get(event.get("to") or "")
+        return [(thread, compose_text(cfg, role, event))] if role else []
 
     if action == "comment":
         actor = int(event.get("actor_id") or 0)
         author = int(event.get("author_id") or 0)
         assignee = int(event.get("assignee_id") or 0)
-        # Получатели = участники, кроме автора коммента. author↔manager, assignee↔executor.
-        roles: list[str] = []
-        if author and author != actor:
-            roles.append("manager")
-        if assignee and assignee != actor:
-            roles.append("executor")
-        seen_threads: set[int] = set()
-        for role in roles:
-            thread = thread_for_role(pcfg, role)
-            if thread and thread not in seen_threads:
-                seen_threads.add(thread)
-                out.append((thread, compose_text(cfg, role, event)))
-        return out
+        # Дёргаем, если есть участник (автор/исполнитель), который коммент НЕ писал.
+        # Обе роли живут в одном топике проекта, поэтому job ровно один.
+        has_recipient = (author and author != actor) or (assignee and assignee != actor)
+        return [(thread, compose_text(cfg, "executor", event))] if has_recipient else []
 
     return []
 
@@ -235,6 +269,57 @@ def enqueue(db_path: str, chat_id: int, thread_id: int, text: str) -> int:
         conn.close()
 
 
+# Антиспам эскалаций: причина одна на проект, а событий по нему может прийти пачка —
+# Менеджеру нужен один тикет «привяжите проект», а не три. Состояние в памяти:
+# после рестарта возможен один лишний алерт на проект, это дешевле персиста.
+_alerted: dict[str, float] = {}
+
+
+def alert_manager(cfg: dict, event: dict, sent_this_pass: int) -> bool:
+    """
+    Разбудить Менеджера: проект не привязан. True — job поставлен (или сымитирован).
+    Гасится по project_key на alert_cooldown и потолком на один проход.
+    """
+    key = str(event.get("project_key") or "")
+    ev_id = int(event.get("id") or 0)
+    now = time.monotonic()
+    cooldown = int(cfg.get("alert_cooldown", 3600))
+
+    if now - _alerted.get(key, -1e9) < cooldown:
+        log(f"ev#{ev_id}: no jarvis thread/project mapping for project_key={key} "
+            f"— SKIPPED (алерт подавлен, cooldown)")
+        return False
+
+    if sent_this_pass >= int(cfg.get("max_alerts_per_pass", 3)):
+        log(f"ev#{ev_id}: no jarvis thread/project mapping for project_key={key} "
+            f"— SKIPPED (потолок алертов за проход)")
+        return False
+
+    manager_thread = int(cfg.get("manager_thread", 0) or 0)
+    if not manager_thread:
+        log(f"ev#{ev_id}: no jarvis thread/project mapping for project_key={key} "
+            f"— SKIPPED (manager_thread не задан, эскалация отключена)")
+        return False
+
+    num = event.get("num") or ("#" + str(event.get("task_id")))
+    text = (
+        f"mxBoard poller: не могу найти проект «{key}» для задачи {num} "
+        f"«{event.get('title') or ''}» (событие ev#{ev_id}, action={event.get('action')}). "
+        f"Укажите thread_id топика в описании проекта в mxBoard — описание целиком "
+        f"должно быть числом. Переиграть это событие: откатить курсор на {ev_id - 1}."
+    )
+
+    _alerted[key] = now
+    if cfg.get("dry_run", False):
+        log(f"[dry] АЛЕРТ → Менеджер (thread {manager_thread}): {text[:100]}")
+    else:
+        job_id = enqueue(os.path.expanduser(cfg["jarvis_db"]), int(cfg["default_chat_id"]),
+                         manager_thread, text)
+        log(f"job#{job_id} → Менеджер (thread {manager_thread}): "
+            f"no jarvis thread/project mapping for project_key={key} (ev#{ev_id})")
+    return True
+
+
 def process_once(cfg: dict, rules: dict) -> int:
     since = read_cursor(cfg)
     data = fetch_events(cfg, since)
@@ -246,18 +331,31 @@ def process_once(cfg: dict, rules: dict) -> int:
     db_path = os.path.expanduser(cfg["jarvis_db"])
     dry = bool(cfg.get("dry_run", False))
     enqueued = 0
+    alerts = 0
+    interrupted = False
 
     for ev in events:
         ev_id = int(ev.get("id") or 0)
         try:
-            for thread_id, text in targets_for_event(cfg, rules, ev):
-                if dry:
-                    log(f"[dry] job → thread {thread_id}: {text[:80]}")
-                else:
-                    job_id = enqueue(db_path, chat_id, thread_id, text)
-                    log(f"job#{job_id} → thread {thread_id} (ev#{ev_id} {ev.get('action')} "
-                        f"{ev.get('project_key')}/{ev.get('num')})")
-                enqueued += 1
+            thread, reason = resolve_thread(cfg, str(ev.get("project_key") or ""))
+            if reason == "rest_error":
+                # REST недоступен — это не «проект не привязан». Менеджера не будим,
+                # но и курсор не двигаем: событие переиграется на следующем проходе.
+                log(f"ev#{ev_id}: пропуск прохода — /projects недоступен, повтор позже")
+                interrupted = True
+                break
+            if reason == "unmapped":
+                if alert_manager(cfg, ev, alerts):
+                    alerts += 1
+            else:
+                for thread_id, text in targets_for_event(cfg, rules, ev, thread):
+                    if dry:
+                        log(f"[dry] job → thread {thread_id}: {text[:80]}")
+                    else:
+                        job_id = enqueue(db_path, chat_id, thread_id, text)
+                        log(f"job#{job_id} → thread {thread_id} (ev#{ev_id} {ev.get('action')} "
+                            f"{ev.get('project_key')}/{ev.get('num')})")
+                    enqueued += 1
         except Exception as exc:  # noqa: BLE001 — одно кривое событие не должно рушить цикл
             log(f"ОШИБКА на событии ev#{ev_id}: {exc}")
         # Курсор двигаем после КАЖДОГО события — краш переиграет максимум одно.
@@ -265,9 +363,11 @@ def process_once(cfg: dict, rules: dict) -> int:
             write_cursor(cfg, ev_id)
 
     # Страховка: если бэкенд отдал курсор дальше последнего события (напр. пусто по фильтру).
-    cursor = int(data.get("cursor") or since)
-    if cursor > read_cursor(cfg):
-        write_cursor(cfg, cursor)
+    # При обрыве прохода — НЕ трогаем: иначе перепрыгнем необработанный хвост батча.
+    if not interrupted:
+        cursor = int(data.get("cursor") or since)
+        if cursor > read_cursor(cfg):
+            write_cursor(cfg, cursor)
 
     return enqueued
 
@@ -279,7 +379,14 @@ def main() -> None:
     once = "--once" in sys.argv or bool(cfg.get("once", False))
 
     log(f"старт: config={cfg['_path']} interval={interval}s dry_run={cfg.get('dry_run', False)} "
-        f"cursor={read_cursor(cfg)}")
+        f"cursor={read_cursor(cfg)} manager_thread={cfg.get('manager_thread', 0)}")
+
+    # Прогрев карты: не обязателен (первое событие всё равно её наполнит), но сразу
+    # показывает в логе, какие проекты привязаны — это экономит время при разборе.
+    try:
+        refresh_projects(cfg)
+    except Exception as exc:  # noqa: BLE001 — не повод не стартовать
+        log(f"стартовый прогрев карты проектов не удался: {exc}")
 
     while True:
         try:
