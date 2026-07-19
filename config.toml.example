@@ -1,0 +1,55 @@
+# jarvis-mxboard-poller — конфиг. Скопируйте в config.toml и заполните.
+# config.toml НЕ коммитить (содержит токен) — он в .gitignore.
+
+# Публичный REST mxBoard (эндпоинт /events под ним).
+rest_url = "https://example.org/assets/components/mxboard/rest.php"
+# Bearer-токен пользователя-менеджера отдела (нужен доступ к /events). Первоисточник —
+# apps/mxboard/config/mxboard-agents.json → manager.token (Codex #54).
+rest_token = "ЗАМЕНИТЕ_НА_ТОКЕН_МЕНЕДЖЕРА"
+
+# Локальная БД Jarvis (пишем сюда jobs напрямую — одна машина).
+jarvis_db = "~/projects/jarvis/bot_state.db"
+
+# Курсор (id последнего обработанного события журнала).
+state_file = "~/.local/state/jarvis-mxboard-poller/cursor"
+
+# Как часто опрашивать REST, сек.
+poll_interval = 15
+# Сколько событий тянуть за раз.
+batch_limit = 100
+# Таймаут HTTP, сек.
+http_timeout = 20
+
+# Общий chat_id форума Jarvis (все топики в нём). См. manager_topics.
+default_chat_id = -1001234567890
+
+# dry_run=true — только логировать, что БЫ отправили, без записи в jobs. Для обкатки.
+dry_run = true
+
+# Привязка mxBoard-проект → топик Telegram (thread_id).
+# Модель «ОДИН топик на проект» (выбрана): задайте общий `thread` — обе роли
+# (исполнитель и менеджер) идут в него, различаясь текстом-триггером.
+# Модель «два топика»: вместо `thread` задайте executor_thread и manager_thread раздельно.
+# 0 / не задано = проект не маршрутизируется.
+[projects.default]
+thread = 0               # топик проекта «Новый SG» (заполнить thread_id)
+
+# [projects.profitgroup]
+# thread = 6609
+
+# [projects.visacenter]
+# thread = 6999          # shengen-visa-service.com
+
+# Правила маршрутизации: событие/стадия → роль. Значения по умолчанию (можно не задавать):
+#   create=executor, plan=manager, confirm=executor, review=manager, in_progress=executor
+[rules]
+create = "executor"
+plan = "manager"
+confirm = "executor"
+review = "manager"
+in_progress = "executor"
+
+# (необязательно) свои шаблоны текста-триггера. Плейсхолдеры: {tag} {title} {actor} {to} {preview}
+# [texts]
+# create = "Ты Claude. Новая задача {tag} «{title}» — бери в работу."
+# move_confirm = "{tag} «{title}»: план согласован, реализуй."

@@ -1,0 +1,14 @@
+[Unit]
+Description=jarvis-mxboard-poller — мост mxBoard → Jarvis (jobs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/jarvis-mxboard-poller
+ExecStart=/usr/bin/python3 %h/projects/jarvis-mxboard-poller/poller.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
