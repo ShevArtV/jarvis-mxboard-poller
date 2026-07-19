@@ -53,11 +53,14 @@ projects_ttl = 300
 # Правила маршрутизации: событие/стадия → роль. Значения по умолчанию (можно не задавать):
 #   create=executor, plan=manager, confirm=executor, review=manager, in_progress=executor
 [rules]
-create = "executor"
+# Гейт запуска: исполнителя будит ТОЛЬКО перевод карточки в to_start (и confirm —
+# старт реализации после одобрения плана). Создание задачи не запускает агента:
+# постановка вызревает в бэклоге, работу открывает автор вручную. Ключ `create`
+# здесь бесполезен — событие create игнорируется в коде.
+to_start = "executor"
 plan = "manager"
 confirm = "executor"
 review = "manager"
-in_progress = "executor"
 
 # (необязательно) свои шаблоны текста-триггера. Плейсхолдеры: {tag} {title} {actor} {to} {preview}
 # [texts]

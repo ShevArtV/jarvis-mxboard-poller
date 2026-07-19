@@ -61,13 +61,24 @@ CONFIG_CANDIDATES = [
 ]
 
 # Роль, назначаемая по ключу целевой колонки (move) и псевдо-ключу 'create'.
+# Правила «стадия → кого будим». Ключ `create` намеренно отсутствует: постановка задачи
+# НЕ запускает исполнителя. Работу открывает ручной перевод карточки в `to_start` — это
+# гейт запуска агента, который может быть занят или без токенов. Второй гейт — `confirm`
+# (автор одобрил план, можно реализовывать). `in_progress` тоже не будит никого: туда
+# карточку двигает сам исполнитель, уведомлять некого.
 DEFAULT_RULES = {
-    "create": "executor",
+    "to_start": "executor",
     "plan": "manager",
     "confirm": "executor",
     "review": "manager",
-    "in_progress": "executor",
 }
+
+# Стадии, на которых работа ещё не открыта: комментарий здесь — доработка постановки,
+# исполнителя дёргать нельзя, иначе гейт `to_start` обходится обычным комментарием.
+STAGES_BEFORE_START = {"backlog"}
+
+# Стадии, на которых карточка уже закрыта или снята: будить по ним тоже незачем.
+STAGES_CLOSED = {"done", "cancel"}
 
 
 def log(msg: str) -> None:
@@ -228,6 +239,9 @@ def compose_text(cfg: dict, role: str, event: dict) -> str:
         if key in texts:
             return texts[key].format(tag=tag, title=title, actor=actor, to=to)
         stage_defaults = {
+            "to_start": (f"Задача {tag} «{title}» открыта в работу (to_start) — ты исполнитель. "
+                         f"Прочитай карточку в mxBoard, изучи задачу и вынеси план работ: "
+                         f"опиши его в комментарии и переведи карточку в стадию plan."),
             "plan": f"Задача {tag} «{title}» перешла в стадию plan. Проверь план и одобри или скорректируй.",
             "confirm": f"Задача {tag} «{title}»: план согласован (confirm). Реализуй его.",
             "review": (f"Задача {tag} «{title}» на ревью. Сделай код-ревью; "
@@ -246,15 +260,22 @@ def targets_for_event(cfg: dict, rules: dict, event: dict, thread: int) -> list[
     """
     action = event.get("action")
 
+    # Создание задачи никого не будит: карточка падает в бэклог, где постановка ещё
+    # дорабатывается. Агента открывает автор переводом в `to_start`.
     if action == "create":
-        role = rules.get("create")
-        return [(thread, compose_text(cfg, role, event))] if role else []
+        return []
 
     if action == "move":
         role = rules.get(event.get("to") or "")
         return [(thread, compose_text(cfg, role, event))] if role else []
 
     if action == "comment":
+        # Стадия карточки на момент события (REST отдаёт её с mxBoard 2.4.1). Пустая —
+        # старая версия пакета: тогда не гейтим, иначе молча оглохнем на всех проектах.
+        stage = (event.get("task_stage") or "").strip()
+        if stage and (stage in STAGES_BEFORE_START or stage in STAGES_CLOSED):
+            return []
+
         actor = int(event.get("actor_id") or 0)
         author = int(event.get("author_id") or 0)
         assignee = int(event.get("assignee_id") or 0)
