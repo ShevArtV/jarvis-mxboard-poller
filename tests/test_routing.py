@@ -2,10 +2,10 @@
 """
 Юнит-проверки маршрутизации поллера. Запуск: python3 tests/test_routing.py
 
-Без сети и без БД: REST подменяется на заглушку, enqueue — на счётчик, а
-jarvis_db указывает в несуществующий путь. До боевой jobs дотянуться физически
-нечем — и это не перестраховка: «сухая» проверка однажды уже создала реальный job
-(камень из БЗ, 2026-07-20, отсутствовал --config).
+Без сети, Telegram и БД: REST подменяется на заглушку, deliver_notice — на счётчик,
+а jarvis_db указывает в несуществующий путь. До боевого Telegram и БД дотянуться
+физически нечем — и это не перестраховка: «сухая» проверка однажды уже создала
+реальный запуск (камень из БЗ, 2026-07-20, отсутствовал --config).
 """
 
 import os
@@ -153,7 +153,14 @@ def targets(**kw):
     return poller.targets_for_event(CFG, ev(**kw), META)
 
 
-# AC 1-3: события, которые не создают job.
+check("executor prompt требует комментарий в карточке",
+      "после завершения текущего хода" in poller.compose_text(CFG, "executor", ev()).lower(),
+      True)
+check("manager prompt не получает executor-инструкцию",
+      "после завершения текущего хода" in poller.compose_text(CFG, "manager", ev()).lower(),
+      False)
+
+# AC 1-3: события, которые не создают notice.
 check("create не будит", targets(action="create"), [])
 check("move в начальную стадию не будит", targets(action="move", to="inbox"), [])
 check("move в финальную стадию не будит", targets(action="move", to="closed"), [])
@@ -202,7 +209,7 @@ check("comment без стадии будит (старый пакет)",
 
 print("\nprocess_once (приоритет override -> default -> alert):")
 STATE = "/tmp/poller-test-cursor"
-real_enqueue = poller.enqueue
+real_deliver_notice = poller.deliver_notice
 
 
 def run(events, fields_payload, projects_map, cfg_extra=None):
@@ -225,8 +232,8 @@ def run(events, fields_payload, projects_map, cfg_extra=None):
         raise AssertionError("неожиданный путь " + path)
 
     poller.rest_get = fake_rest
-    poller.enqueue = lambda db, chat, thread, text: (
-        sent.append((thread, "alert" if "mxBoard poller:" in text else "job")) or 1)
+    poller.deliver_notice = lambda cfg, db, chat, thread, text, kind="mxboard_notice": (
+        sent.append((thread, "alert" if "mxBoard poller:" in text else "notice")) or 1)
     poller._project_meta.clear()
     poller._last_refresh = 0.0
     poller._alerted.clear()
@@ -238,11 +245,11 @@ def run(events, fields_payload, projects_map, cfg_extra=None):
 
 check("пустой override -> дефолт проекта",
       run([ev(id=10)], {"execution_thread": ""}, {"mxboard": 9411}),
-      [(9411, "job")])
+      [(9411, "notice")])
 
 check("валидный override -> временный топик",
       run([ev(id=11)], {"execution_thread": "12345"}, {"mxboard": 9411}),
-      [(12345, "job")])
+      [(12345, "notice")])
 
 check("мусорный override -> алерт, задача НЕ запущена",
       run([ev(id=12)], {"execution_thread": "тред"}, {"mxboard": 9411}),
@@ -250,30 +257,30 @@ check("мусорный override -> алерт, задача НЕ запущен
 
 check("REST задачи упал -> дефолт проекта, не алерт",
       run([ev(id=13)], RuntimeError("boom"), {"mxboard": 9411}),
-      [(9411, "job")])
+      [(9411, "notice")])
 
 check("проект не привязан -> алерт",
       run([ev(id=14)], {"execution_thread": "12345"}, {"other": 1}),
       [(42, "alert")])
 
-check("create: ни job, ни запроса задачи",
+check("create: ни notice, ни запроса задачи",
       run([ev(id=15, action="create")], {"execution_thread": "12345"}, {"mxboard": 9411}),
       [])
 
 check("override при comment тоже работает",
       run([ev(id=16, action="comment", task_stage="whatever")],
           {"execution_thread": "12345"}, {"mxboard": 9411}),
-      [(12345, "job")])
+      [(12345, "notice")])
 
 # AC 7: временный топик заводится под РАБОТУ по задаче. Менеджер ведёт все проекты
 # сразу — увести его из своего топика значит потерять его же контекст.
-check("manager-job идёт в manager_thread ВОПРЕКИ валидному override",
+check("manager-notice идёт в manager_thread ВОПРЕКИ валидному override",
       run([ev(id=40, actor_id=EXECUTOR)], {"execution_thread": "12345"}, {"mxboard": 9411}),
-      [(42, "job")])
+      [(42, "notice")])
 
-check("manager-job не трогает мусорный override (алерта нет, job есть)",
+check("manager-notice не трогает мусорный override (алерта нет, notice есть)",
       run([ev(id=41, actor_id=EXECUTOR)], {"execution_thread": "тред"}, {"mxboard": 9411}),
-      [(42, "job")])
+      [(42, "notice")])
 
 check("кулдаун: два кривых события одной задачи -> один алерт",
       run([ev(id=17), ev(id=18)], {"execution_thread": "плохо"}, {"mxboard": 9411}),
@@ -285,12 +292,12 @@ check("потолок алертов за проход",
               {"max_alerts_per_pass": 2})),
       2)
 
-check("manager_thread=0 -> ни алерта, ни job",
+check("manager_thread=0 -> ни алерта, ни notice",
       run([ev(id=30)], {"execution_thread": "плохо"}, {"mxboard": 9411},
           {"manager_thread": 0}),
       [])
 
-poller.enqueue = real_enqueue
+poller.deliver_notice = real_deliver_notice
 
 
 print("\nconfig_candidates (--config):")

@@ -5,15 +5,15 @@ jarvis-mxboard-poller — локальный PULL-мост «mxBoard → Jarvis�
 Зачем именно pull. Сайт mxBoard живёт на внешнем хостинге, Jarvis — на этой машине
 за NAT. Прямой push (плагин MODX → Jarvis) потребовал бы выставить Jarvis наружу
 (тоннель + открытый триггер запуска агентов). Вместо этого поллер, запущенный рядом с
-Jarvis, сам ходит на ПУБЛИЧНЫЙ REST mxBoard, читает ленту журнала по курсору и пишет
-задание прямо в локальную SQLite Jarvis (jobs) — без всякой экспозиции.
+Jarvis, сам ходит на ПУБЛИЧНЫЙ REST mxBoard, читает ленту журнала по курсору и шлёт
+plain-сообщение прямо в нужный Telegram-топик — без всякой экспозиции Jarvis наружу.
 
 Что делает. Раз в poll_interval секунд:
   GET <rest_url>?path=events&since=<cursor>  (Bearer = токен менеджера) →
   каждое событие (создание / смена стадии / комментарий) по правилам маршрутизации →
-  текст-триггер → INSERT в jobs(status='pending') нужного топика Telegram.
-Watcher Jarvis подхватывает pending job и запускает агента в этом топике — ровно как
-если бы оператор написал туда сообщение.
+  текст-триггер → sendMessage в нужный топик Telegram + запись в messages_log.
+Poller НЕ создаёт Jarvis job: job-обёртка сама шлёт служебные safety-нотисы Менеджеру
+при ответе или interrupt, а для mxBoard-задач источник истины — комментарии карточки.
 
 Маршрутизация — по типу события и АВТОРУ действия, а не по названию стадии.
 Названия промежуточных стадий (`plan`, `confirm`, `review`, …) для поллера ничего не
@@ -29,7 +29,7 @@ Watcher Jarvis подхватывает pending job и запускает аге
 своим набором колонок маршрутизируется правильно без правки кода и конфига.
 Конфиг (`start_stage` / `final_stage`) — только страховка, если доска флаги не
 проставила; нет ни того ни другого — НЕ гейтим и пишем в лог: молчащий поллер хуже
-лишнего job'а, потому что пропущенный запуск не виден никому.
+лишнего notice, потому что пропущенный запуск не виден никому.
 
 Привязка проекта к топику живёт В САМОМ mxBoard, не в конфиге: описание проекта
 (`description`) имеет вид `<путь к репозиторию>|<thread_id>`, например
@@ -38,26 +38,26 @@ Watcher Jarvis подхватывает pending job и запускает аге
 `project.key -> {thread, стадии}` из GET /projects (+ /columns) и обновляет её, когда
 встречает незнакомый ключ или когда карта протухла. Поэтому новый проект,
 исправленное описание и перенос флага стадии подхватываются БЕЗ рестарта службы.
-Job Менеджеру уходит в `manager_thread`, job исполнителю — в топик проекта.
+Notice Менеджеру уходит в `manager_thread`, notice исполнителю — в топик проекта.
 
 Временный топик задачи. Один постоянный топик на проект плохо держит параллельную
 работу: пока в нём идёт объёмная фича, срочный багфикс ждать не должен. Поэтому у
 задачи есть необязательное поле `execution_thread` — если оно заполнено валидным
-thread_id, job уходит туда вместо дефолтного топика проекта. Значение читается из
+thread_id, notice уходит туда вместо дефолтного топика проекта. Значение читается из
 GET /tasks/{num} (событие журнала полей задачи не несёт). Приоритет:
     task.execution_thread → project.description → алерт Менеджеру
 Пустое поле — штатный fallback на дефолт проекта; заполненное мусором НЕ падает в
 дефолт молча, а даёт алерт: карточка явно просилась в другой топик.
-Override действует ТОЛЬКО на job исполнителю: временный топик заводится под работу
+Override действует ТОЛЬКО на notice исполнителю: временный топик заводится под работу
 по задаче, и загонять туда Менеджера значит уводить его из его рабочего топика.
 
 Если привязки нет ни в карте, ни после обновления — событие не теряется молча:
-поллер ставит job в топик Менеджера с ev_id/project_key/num/action, чтобы можно
+поллер пишет notice в топик Менеджера с ev_id/project_key/num/action, чтобы можно
 было заполнить описание и при необходимости переиграть событие вручную.
 
 Идемпотентность: курсор (id последнего обработанного события журнала) хранится в
 state_file и продвигается после каждого события. Один и тот же лог не порождает двух
-заданий (кроме краша ровно между enqueue и записью курсора — тогда одно повторное).
+уведомлений (кроме краша ровно между отправкой и записью курсора — тогда одно повторное).
 """
 
 from __future__ import annotations
@@ -74,11 +74,16 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
+EXECUTOR_REPORT_INSTRUCTION = (
+    "\n\nПосле завершения текущего хода напиши комментарий в этой задаче mxBoard "
+    "с результатом: что сделано, что проверено и какие ограничения остались."
+)
+
 def config_candidates() -> list:
     """
     Порядок поиска конфига. `--config PATH` — первым, чтобы изолированный прогон
     (смоук на копии с dry_run) не мог молча взять боевой config.toml: ровно это
-    однажды и случилось — «сухой» тест создал реальный job.
+    однажды и случилось — «сухой» тест создал реальный запуск.
     """
     explicit = None
     argv = sys.argv[1:]
@@ -221,7 +226,7 @@ def project_stages(cfg: dict, project_id: int, project_key: str) -> tuple[str, s
     (GET /projects/{id}/columns), конфиг — только страховка.
 
     Не смогли определить ни там, ни там → ('', '') и запись в лог. Гейта не будет:
-    лишний job виден и его легко отменить, а пропущенный запуск не виден никому —
+    лишний notice виден, а пропущенный запуск не виден никому —
     та же логика, что для события без task_stage.
     """
     start = final = ""
@@ -378,7 +383,10 @@ def compose_text(cfg: dict, role: str, event: dict) -> str:
     key = f"{action}_{role}"
     texts = cfg.get("texts") or {}
     tpl = texts.get(key) or TEXT_DEFAULTS.get(key, "Событие «{action}» по задаче {tag} «{title}».")
-    return tpl.format(**fields)
+    text = tpl.format(**fields)
+    if role == ROLE_EXECUTOR and EXECUTOR_REPORT_INSTRUCTION not in text:
+        text += EXECUTOR_REPORT_INSTRUCTION
+    return text
 
 
 def targets_for_event(cfg: dict, event: dict, meta: dict) -> list[tuple[int, str, str]]:
@@ -439,20 +447,62 @@ def targets_for_event(cfg: dict, event: dict, meta: dict) -> list[tuple[int, str
     return [(int(meta.get("thread") or 0), text, role)]
 
 
-def enqueue(db_path: str, chat_id: int, thread_id: int, text: str) -> int:
+def telegram_token(cfg: dict) -> str:
+    token = str(cfg.get("telegram_token") or os.environ.get("TELEGRAM_TOKEN") or "").strip()
+    if token:
+        return token
+    env_path = os.path.expanduser(str(cfg.get("telegram_env") or "~/projects/jarvis/.env"))
+    try:
+        with open(env_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if "=" not in line:
+                    continue
+                key, value = line.rstrip("\n").split("=", 1)
+                if key.strip() == "TELEGRAM_TOKEN":
+                    return value.strip().strip('"').strip("'")
+    except FileNotFoundError:
+        pass
+    raise RuntimeError("TELEGRAM_TOKEN not found (env, telegram_token, or telegram_env)")
+
+
+def telegram_api(cfg: dict, method: str, params: dict) -> dict:
+    token = telegram_token(cfg)
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = urllib.parse.urlencode(params).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    with urllib.request.urlopen(req, timeout=int(cfg.get("http_timeout", 20))) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    if not body.get("ok"):
+        raise RuntimeError(f"Telegram {method} error: {body}")
+    return body.get("result") or {}
+
+
+def log_notice(db_path: str, chat_id: int, thread_id: int, text: str,
+               telegram_message_id: int | None, kind: str = "mxboard_notice") -> None:
     now = datetime.now(timezone.utc).isoformat()
     conn = sqlite3.connect(db_path, timeout=15)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
-        cur = conn.execute(
-            "INSERT INTO jobs(chat_id, thread_id, text, source, status, created_at) "
-            "VALUES (?, ?, ?, 'mxboard', 'pending', ?)",
-            (chat_id, thread_id, text, now),
+        conn.execute(
+            "INSERT INTO messages_log(chat_id, thread_id, direction, kind, text, "
+            "telegram_message_id, ts) VALUES (?, ?, 'out', ?, ?, ?, ?)",
+            (chat_id, thread_id, kind, text, telegram_message_id, now),
         )
         conn.commit()
-        return int(cur.lastrowid)
     finally:
         conn.close()
+
+
+def deliver_notice(cfg: dict, db_path: str, chat_id: int, thread_id: int, text: str,
+                   kind: str = "mxboard_notice") -> int:
+    result = telegram_api(cfg, "sendMessage", {
+        "chat_id": chat_id,
+        "message_thread_id": thread_id,
+        "text": text,
+    })
+    msg_id = int(result.get("message_id") or 0)
+    log_notice(db_path, chat_id, thread_id, text, msg_id or None, kind)
+    return msg_id
 
 
 # Антиспам эскалаций: причина одна на проект, а событий по нему может прийти пачка —
@@ -463,7 +513,7 @@ _alerted: dict[str, float] = {}
 
 def alert_manager(cfg: dict, event: dict, sent_this_pass: int, kind: str = "unmapped") -> bool:
     """
-    Разбудить Менеджера: маршрут не построен. True — job поставлен (или сымитирован).
+    Разбудить Менеджера: маршрут не построен. True — notice отправлен (или сымитирован).
     Гасится на alert_cooldown и потолком на один проход.
 
     kind='unmapped' — у проекта нет привязки; ключ гашения — project_key, потому что
@@ -519,9 +569,9 @@ def alert_manager(cfg: dict, event: dict, sent_this_pass: int, kind: str = "unma
     if cfg.get("dry_run", False):
         log(f"[dry] АЛЕРТ → Менеджер (thread {manager_thread}): {text[:100]}")
     else:
-        job_id = enqueue(os.path.expanduser(cfg["jarvis_db"]), int(cfg["default_chat_id"]),
-                         manager_thread, text)
-        log(f"job#{job_id} → Менеджер (thread {manager_thread}): {reason_log} (ev#{ev_id})")
+        msg_id = deliver_notice(cfg, os.path.expanduser(cfg["jarvis_db"]),
+                                int(cfg["default_chat_id"]), manager_thread, text)
+        log(f"notice#{msg_id} → Менеджер (thread {manager_thread}): {reason_log} (ev#{ev_id})")
     return True
 
 
@@ -535,7 +585,7 @@ def process_once(cfg: dict) -> int:
     chat_id = int(cfg["default_chat_id"])
     db_path = os.path.expanduser(cfg["jarvis_db"])
     dry = bool(cfg.get("dry_run", False))
-    enqueued = 0
+    delivered = 0
     alerts = 0
     interrupted = False
 
@@ -554,7 +604,7 @@ def process_once(cfg: dict) -> int:
                     alerts += 1
             else:
                 targets = targets_for_event(cfg, ev, meta)
-                # Временный топик задачи спрашиваем ТОЛЬКО когда job реально будет и
+                # Временный топик задачи спрашиваем ТОЛЬКО когда notice реально будет и
                 # только ради исполнителя: Менеджеру override не адресован, а лишний
                 # HTTP на каждое проходное событие ленты не нужен.
                 if any(role == ROLE_EXECUTOR for _, _, role in targets):
@@ -574,12 +624,12 @@ def process_once(cfg: dict) -> int:
 
                 for thread_id, text, _role in targets:
                     if dry:
-                        log(f"[dry] job → thread {thread_id}: {text[:80]}")
+                        log(f"[dry] notice → thread {thread_id}: {text[:80]}")
                     else:
-                        job_id = enqueue(db_path, chat_id, thread_id, text)
-                        log(f"job#{job_id} → thread {thread_id} (ev#{ev_id} {ev.get('action')} "
+                        msg_id = deliver_notice(cfg, db_path, chat_id, thread_id, text)
+                        log(f"notice#{msg_id} → thread {thread_id} (ev#{ev_id} {ev.get('action')} "
                             f"{ev.get('project_key')}/{ev.get('num')})")
-                    enqueued += 1
+                    delivered += 1
         except Exception as exc:  # noqa: BLE001 — одно кривое событие не должно рушить цикл
             log(f"ОШИБКА на событии ev#{ev_id}: {exc}")
         # Курсор двигаем после КАЖДОГО события — краш переиграет максимум одно.
@@ -593,7 +643,7 @@ def process_once(cfg: dict) -> int:
         if cursor > read_cursor(cfg):
             write_cursor(cfg, cursor)
 
-    return enqueued
+    return delivered
 
 
 def main() -> None:
@@ -615,7 +665,7 @@ def main() -> None:
         try:
             n = process_once(cfg)
             if n:
-                log(f"обработано заданий: {n}")
+                log(f"обработано уведомлений: {n}")
         except urllib.error.URLError as exc:
             log(f"сеть недоступна: {exc} — повтор через интервал")
         except Exception as exc:  # noqa: BLE001
