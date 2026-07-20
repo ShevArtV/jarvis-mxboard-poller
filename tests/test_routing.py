@@ -37,13 +37,20 @@ CFG = {
     "max_alerts_per_pass": 3,
 }
 
-RULES = dict(poller.DEFAULT_RULES)
+# Стадии проекта приходят из ДАННЫХ доски (флаги is_initial/is_final колонок), а не из
+# кода поллера. В тестах имена намеренно НЕ совпадают с боевыми `backlog`/`done`: если
+# где-то остался хардкод, эти кейсы его вскроют.
+META = {"thread": 9411, "project_id": 7, "start_stage": "inbox", "final_stage": "closed"}
+
+# author_id=1 — Менеджер (автор задачи), assignee_id=2 — исполнитель.
+MANAGER, EXECUTOR, OUTSIDER = 1, 2, 99
 
 
 def ev(**kw):
-    base = {"id": 1, "action": "move", "to": "to_start", "num": "2607-99",
+    base = {"id": 1, "action": "move", "to": "whatever", "num": "2607-99",
             "title": "T", "project_key": "mxboard", "task_id": 29,
-            "author_id": 1, "assignee_id": 2, "actor_id": 1, "task_stage": ""}
+            "author_id": MANAGER, "assignee_id": EXECUTOR, "actor_id": MANAGER,
+            "task_stage": ""}
     base.update(kw)
     return base
 
@@ -98,27 +105,99 @@ check("нет num и task_id", poller.task_override_thread(CFG, ev(num="", task_
       (0, "empty", ""))
 
 
-print("\ntargets_for_event (гейт to_start):")
-check("create не будит", poller.targets_for_event(CFG, RULES, ev(action="create"), 100), [])
-check("move to_start будит",
-      len(poller.targets_for_event(CFG, RULES, ev(action="move", to="to_start"), 100)), 1)
-check("move backlog не будит",
-      poller.targets_for_event(CFG, RULES, ev(action="move", to="backlog"), 100), [])
-check("move in_progress не будит",
-      poller.targets_for_event(CFG, RULES, ev(action="move", to="in_progress"), 100), [])
-check("comment в backlog не будит",
-      poller.targets_for_event(CFG, RULES, ev(action="comment", task_stage="backlog"), 100), [])
-check("comment в done не будит",
-      poller.targets_for_event(CFG, RULES, ev(action="comment", task_stage="done"), 100), [])
-check("comment в in_progress будит",
-      len(poller.targets_for_event(CFG, RULES, ev(action="comment", task_stage="in_progress"), 100)), 1)
+print("\nparse_stage_flags (ключи стадий — из данных доски):")
+COLUMNS = [
+    {"key": "inbox", "is_initial": True, "is_final": False},
+    {"key": "whatever", "is_initial": False, "is_final": False},
+    {"key": "closed", "is_initial": False, "is_final": True},
+]
+check("флаги колонок", poller.parse_stage_flags(COLUMNS), ("inbox", "closed"))
+check("флагов нет -> пусто",
+      poller.parse_stage_flags([{"key": "a"}, {"key": "b"}]), ("", ""))
+check("колонок нет -> пусто", poller.parse_stage_flags([]), ("", ""))
+check("колонка без ключа игнорируется",
+      poller.parse_stage_flags([{"key": "", "is_initial": True}, {"key": "s", "is_initial": True}]),
+      ("s", ""))
+
+
+print("\nproject_stages (доска -> конфиг -> не гейтим):")
+stub_rest([{"key": "inbox", "is_initial": True}, {"key": "closed", "is_final": True}])
+check("доска задаёт стадии", poller.project_stages(CFG, 7, "mxboard"), ("inbox", "closed"))
+
+stub_rest([{"key": "a"}, {"key": "b"}])
+check("доска молчит -> конфиг",
+      poller.project_stages({**CFG, "start_stage": "cfg_start", "final_stage": "cfg_final"},
+                            7, "mxboard"),
+      ("cfg_start", "cfg_final"))
+
+stub_rest([{"key": "a"}, {"key": "b"}])
+check("ни доски, ни конфига -> гейт выключен",
+      poller.project_stages(CFG, 7, "mxboard"), ("", ""))
+
+stub_rest(raises=RuntimeError("REST columns error: 403"))
+check("REST колонок упал -> конфиг",
+      poller.project_stages({**CFG, "start_stage": "cfg_start", "final_stage": "cfg_final"},
+                            7, "mxboard"),
+      ("cfg_start", "cfg_final"))
+
+
+print("\ntargets_for_event (routing по actor_id):")
+
+
+def targets(**kw):
+    # У события `comment` колонки пусты: mxBoard пишет его как log(..., 'comment', '', '')
+    # (TaskService.php:301), а стадия карточки приезжает отдельным полем task_stage.
+    # Фикстура обязана это повторять, иначе тест доказывает не то, что происходит.
+    if kw.get("action") == "comment":
+        kw.setdefault("to", "")
+    return poller.targets_for_event(CFG, ev(**kw), META)
+
+
+# AC 1-3: события, которые не создают job.
+check("create не будит", targets(action="create"), [])
+check("move в начальную стадию не будит", targets(action="move", to="inbox"), [])
+check("move в финальную стадию не будит", targets(action="move", to="closed"), [])
+check("comment в начальной стадии не будит",
+      targets(action="comment", task_stage="inbox"), [])
+check("comment в финальной стадии не будит",
+      targets(action="comment", task_stage="closed"), [])
+check("неизвестное действие не будит", targets(action="assign"), [])
+
+# AC 4-7: handoff по автору действия.
+check("move Менеджера -> исполнитель в топик проекта",
+      targets(action="move", actor_id=MANAGER), [(9411, poller.compose_text(
+          CFG, "executor", ev(action="move", actor_id=MANAGER)), "executor")])
+check("move исполнителя -> Менеджер в manager_thread",
+      [(t, r) for t, _, r in targets(action="move", actor_id=EXECUTOR)],
+      [(42, "manager")])
+check("comment Менеджера -> исполнитель в топик проекта",
+      [(t, r) for t, _, r in targets(action="comment", task_stage="whatever", actor_id=MANAGER)],
+      [(9411, "executor")])
+check("comment исполнителя -> Менеджер в manager_thread",
+      [(t, r) for t, _, r in targets(action="comment", task_stage="whatever", actor_id=EXECUTOR)],
+      [(42, "manager")])
+
+# AC 8: имена промежуточных стадий не участвуют в routing.
+for stage in ("to_start", "plan", "confirm", "review", "in_progress", "cancel", "выдуманная"):
+    check(f"промежуточная «{stage}» будит второго участника",
+          [(t, r) for t, _, r in targets(action="move", to=stage, actor_id=EXECUTOR)],
+          [(42, "manager")])
+
+# Вырожденные конфигурации участников.
+check("задача сама на себя не будит",
+      targets(author_id=5, assignee_id=5, actor_id=5), [])
+check("без исполнителя не будит", targets(assignee_id=0), [])
+check("сторонний actor будит исполнителя",
+      [(t, r) for t, _, r in targets(actor_id=OUTSIDER)], [(9411, "executor")])
+check("manager_thread=0 -> Менеджера будить некуда",
+      poller.targets_for_event({**CFG, "manager_thread": 0}, ev(actor_id=EXECUTOR), META), [])
+
+# Гейт стадий выключен (доска и конфиг молчат) — будим всё, включая стартовую.
+check("без известных стадий гейта нет",
+      len(poller.targets_for_event(CFG, ev(to="inbox"),
+                                   {**META, "start_stage": "", "final_stage": ""})), 1)
 check("comment без стадии будит (старый пакет)",
-      len(poller.targets_for_event(CFG, RULES, ev(action="comment", task_stage=""), 100)), 1)
-check("comment сам себе не будит",
-      poller.targets_for_event(CFG, RULES,
-                               ev(action="comment", actor_id=1, author_id=1, assignee_id=0), 100), [])
-check("топик в target = переданный дефолт",
-      poller.targets_for_event(CFG, RULES, ev(), 777)[0][0], 777)
+      len(targets(action="comment", to="", task_stage="")), 1)
 
 
 print("\nprocess_once (приоритет override -> default -> alert):")
@@ -135,7 +214,10 @@ def run(events, fields_payload, projects_map, cfg_extra=None):
         if path == "events":
             return {"events": events, "cursor": events[-1]["id"] if events else 0}
         if path == "projects":
-            return [{"key": k, "description": f"/p/{k}|{v}"} for k, v in projects_map.items()]
+            return [{"id": i + 1, "key": k, "description": f"/p/{k}|{v}"}
+                    for i, (k, v) in enumerate(projects_map.items())]
+        if path.endswith("/columns"):
+            return COLUMNS
         if path.startswith("tasks/"):
             if isinstance(fields_payload, Exception):
                 raise fields_payload
@@ -145,12 +227,12 @@ def run(events, fields_payload, projects_map, cfg_extra=None):
     poller.rest_get = fake_rest
     poller.enqueue = lambda db, chat, thread, text: (
         sent.append((thread, "alert" if "mxBoard poller:" in text else "job")) or 1)
-    poller._project_threads.clear()
+    poller._project_meta.clear()
     poller._last_refresh = 0.0
     poller._alerted.clear()
     if os.path.exists(STATE):
         os.remove(STATE)
-    poller.process_once(cfg, RULES)
+    poller.process_once(cfg)
     return sent
 
 
@@ -179,9 +261,19 @@ check("create: ни job, ни запроса задачи",
       [])
 
 check("override при comment тоже работает",
-      run([ev(id=16, action="comment", task_stage="in_progress")],
+      run([ev(id=16, action="comment", task_stage="whatever")],
           {"execution_thread": "12345"}, {"mxboard": 9411}),
       [(12345, "job")])
+
+# AC 7: временный топик заводится под РАБОТУ по задаче. Менеджер ведёт все проекты
+# сразу — увести его из своего топика значит потерять его же контекст.
+check("manager-job идёт в manager_thread ВОПРЕКИ валидному override",
+      run([ev(id=40, actor_id=EXECUTOR)], {"execution_thread": "12345"}, {"mxboard": 9411}),
+      [(42, "job")])
+
+check("manager-job не трогает мусорный override (алерта нет, job есть)",
+      run([ev(id=41, actor_id=EXECUTOR)], {"execution_thread": "тред"}, {"mxboard": 9411}),
+      [(42, "job")])
 
 check("кулдаун: два кривых события одной задачи -> один алерт",
       run([ev(id=17), ev(id=18)], {"execution_thread": "плохо"}, {"mxboard": 9411}),

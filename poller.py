@@ -15,21 +15,30 @@ Jarvis, сам ходит на ПУБЛИЧНЫЙ REST mxBoard, читает л�
 Watcher Jarvis подхватывает pending job и запускает агента в этом топике — ровно как
 если бы оператор написал туда сообщение.
 
-Маршрутизация (конфиг, не хардкод):
-  - create                 → роль executor (исполнитель)
-  - move → plan            → manager   (одобрить/скорректировать план)
-  - move → confirm         → executor  (реализовать согласованный план)
-  - move → review          → manager   (код-ревью; вернуть в in_progress при правках)
-  - move → in_progress     → executor  (возврат в работу)
-  - comment                → участник {author, assignee}, который НЕ автор комментария
+Маршрутизация — по типу события и АВТОРУ действия, а не по названию стадии.
+Названия промежуточных стадий (`plan`, `confirm`, `review`, …) для поллера ничего не
+значат: они нужны людям, чтобы понимать состояние карточки. Кто должен сделать
+следующий ход, определяется тем, кто сделал предыдущий:
+  - create                    → никого (постановка вызревает в начальной стадии)
+  - move / comment от автора   → будим исполнителя (assignee)
+  - move / comment от исполнителя → будим Менеджера (автора задачи)
+  - move / comment от третьего лица → будим исполнителя (сторонний ход — вводная в работу)
+Начальная и финальная стадии молчат. Их ключи поллер не знает наизусть, а берёт из
+данных доски: `GET /projects/{id}/columns` отдаёт колонки с флагами `is_initial` /
+`is_final` (у mxBoard ровно один носитель каждого флага на проект). Так проект со
+своим набором колонок маршрутизируется правильно без правки кода и конфига.
+Конфиг (`start_stage` / `final_stage`) — только страховка, если доска флаги не
+проставила; нет ни того ни другого — НЕ гейтим и пишем в лог: молчащий поллер хуже
+лишнего job'а, потому что пропущенный запуск не виден никому.
+
 Привязка проекта к топику живёт В САМОМ mxBoard, не в конфиге: описание проекта
 (`description`) имеет вид `<путь к репозиторию>|<thread_id>`, например
 `/home/user/projects/myproject|9411`. Путь нужен исполнителю (по нему он
 понимает, где лежит код), число после `|` — нам. Поллер лениво строит карту
-`project.key -> thread_id` из GET /projects и обновляет её, когда встречает
-незнакомый ключ. Поэтому новый проект (или исправленное описание) подхватывается
-БЕЗ рестарта службы — достаточно отредактировать описание в UI mxBoard.
-Роли executor/manager идут в один топик проекта, различаясь текстом-триггером.
+`project.key -> {thread, стадии}` из GET /projects (+ /columns) и обновляет её, когда
+встречает незнакомый ключ или когда карта протухла. Поэтому новый проект,
+исправленное описание и перенос флага стадии подхватываются БЕЗ рестарта службы.
+Job Менеджеру уходит в `manager_thread`, job исполнителю — в топик проекта.
 
 Временный топик задачи. Один постоянный топик на проект плохо держит параллельную
 работу: пока в нём идёт объёмная фича, срочный багфикс ждать не должен. Поэтому у
@@ -39,6 +48,8 @@ GET /tasks/{num} (событие журнала полей задачи не н�
     task.execution_thread → project.description → алерт Менеджеру
 Пустое поле — штатный fallback на дефолт проекта; заполненное мусором НЕ падает в
 дефолт молча, а даёт алерт: карточка явно просилась в другой топик.
+Override действует ТОЛЬКО на job исполнителю: временный топик заводится под работу
+по задаче, и загонять туда Менеджера значит уводить его из его рабочего топика.
 
 Если привязки нет ни в карте, ни после обновления — событие не теряется молча:
 поллер ставит job в топик Менеджера с ev_id/project_key/num/action, чтобы можно
@@ -83,25 +94,12 @@ def config_candidates() -> list:
         os.path.expanduser("~/.config/jarvis-mxboard-poller/config.toml"),
     ]
 
-# Роль, назначаемая по ключу целевой колонки (move) и псевдо-ключу 'create'.
-# Правила «стадия → кого будим». Ключ `create` намеренно отсутствует: постановка задачи
-# НЕ запускает исполнителя. Работу открывает ручной перевод карточки в `to_start` — это
-# гейт запуска агента, который может быть занят или без токенов. Второй гейт — `confirm`
-# (автор одобрил план, можно реализовывать). `in_progress` тоже не будит никого: туда
-# карточку двигает сам исполнитель, уведомлять некого.
-DEFAULT_RULES = {
-    "to_start": "executor",
-    "plan": "manager",
-    "confirm": "executor",
-    "review": "manager",
-}
-
-# Стадии, на которых работа ещё не открыта: комментарий здесь — доработка постановки,
-# исполнителя дёргать нельзя, иначе гейт `to_start` обходится обычным комментарием.
-STAGES_BEFORE_START = {"backlog"}
-
-# Стадии, на которых карточка уже закрыта или снята: будить по ним тоже незачем.
-STAGES_CLOSED = {"done", "cancel"}
+# Две роли-адресата. Различаются не только текстом-триггером, но и топиком:
+# исполнитель работает в топике проекта (или во временном топике задачи), Менеджер —
+# всегда в своём. Никакой таблицы «стадия → роль» больше нет: роль выводится из того,
+# кто сделал предыдущий ход (см. targets_for_event).
+ROLE_EXECUTOR = "executor"
+ROLE_MANAGER = "manager"
 
 
 def log(msg: str) -> None:
@@ -165,12 +163,13 @@ def fetch_events(cfg: dict, since: int) -> dict:
     return data or {"events": [], "cursor": since}
 
 
-# ── Карта project.key → thread_id ───────────────────────────────────────────────
-# Источник истины — описание проекта в mxBoard. Живёт в памяти процесса и
-# обновляется лениво: только когда встретился незнакомый ключ (и не чаще
-# projects_refresh_min_interval). Никакого [projects.*] в конфиге больше нет.
+# ── Карта project.key → {thread, стадии} ────────────────────────────────────────
+# Источник истины — сам mxBoard: топик в описании проекта, ключи начальной и финальной
+# стадии во флагах его колонок. Живёт в памяти процесса и обновляется лениво: только
+# когда встретился незнакомый ключ (и не чаще projects_refresh_min_interval) либо когда
+# карта протухла. Никакого [projects.*] и [rules] в конфиге больше нет.
 
-_project_threads: dict[str, int] = {}
+_project_meta: dict[str, dict] = {}
 _last_refresh: float = 0.0
 
 
@@ -193,46 +192,100 @@ def parse_thread(description: str) -> int:
     return int(tail) if int(tail) > 0 else 0
 
 
+def parse_stage_flags(columns) -> tuple[str, str]:
+    """
+    Колонки проекта → (ключ начальной стадии, ключ финальной стадии).
+
+    Флаги `is_initial` / `is_final` — собственная семантика mxBoard: у проекта ровно
+    один носитель каждого (StructureService переносит флаг при назначении и не даёт
+    удалить носителя). Поэтому поллеру не нужно знать, что стадии зовут `backlog` и
+    `done`: доска сама говорит, какая из её колонок стартовая, а какая финальная.
+
+    Флага нет ни на одной колонке → пустая строка: решение о fallback — уровнем выше.
+    """
+    start = final = ""
+    for col in columns or []:
+        key = str(col.get("key") or "")
+        if not key:
+            continue
+        if col.get("is_initial") and not start:
+            start = key
+        if col.get("is_final") and not final:
+            final = key
+    return start, final
+
+
+def project_stages(cfg: dict, project_id: int, project_key: str) -> tuple[str, str]:
+    """
+    Ключи начальной и финальной стадии проекта. Основной источник — доска
+    (GET /projects/{id}/columns), конфиг — только страховка.
+
+    Не смогли определить ни там, ни там → ('', '') и запись в лог. Гейта не будет:
+    лишний job виден и его легко отменить, а пропущенный запуск не виден никому —
+    та же логика, что для события без task_stage.
+    """
+    start = final = ""
+    if project_id:
+        try:
+            start, final = parse_stage_flags(rest_get(cfg, f"projects/{project_id}/columns"))
+        except Exception as exc:  # noqa: BLE001 — сеть/права: падаем на конфиг
+            log(f"проект «{project_key}»: не удалось прочитать колонки: {exc}")
+
+    start = start or str(cfg.get("start_stage") or "").strip()
+    final = final or str(cfg.get("final_stage") or "").strip()
+    if not start and not final:
+        log(f"проект «{project_key}»: ни доска, ни конфиг не задают начальную/финальную "
+            f"стадию — гейт стадий отключён, будят все события")
+    return start, final
+
+
 def refresh_projects(cfg: dict) -> None:
-    """Перечитать /projects в карту. Бросает наверх — вызывающий решает, что делать."""
+    """Перечитать /projects (+ колонки) в карту. Бросает наверх — решает вызывающий."""
     global _last_refresh
     _last_refresh = time.monotonic()
-    fresh: dict[str, int] = {}
+    fresh: dict[str, dict] = {}
     for p in rest_get(cfg, "projects") or []:
         thread = parse_thread(str(p.get("description") or ""))
-        if thread:
-            fresh[str(p.get("key") or "")] = thread
-    _project_threads.clear()
-    _project_threads.update(fresh)
-    log(f"карта проектов обновлена: {len(fresh)} привязок ({', '.join(sorted(fresh)) or '—'})")
+        if not thread:
+            continue
+        key = str(p.get("key") or "")
+        project_id = int(p.get("id") or 0)
+        start, final = project_stages(cfg, project_id, key)
+        fresh[key] = {"thread": thread, "project_id": project_id,
+                      "start_stage": start, "final_stage": final}
+    _project_meta.clear()
+    _project_meta.update(fresh)
+    log("карта проектов обновлена: " + (", ".join(
+        f"{k}→{m['thread']} [{m['start_stage'] or '?'}…{m['final_stage'] or '?'}]"
+        for k, m in sorted(fresh.items())) or "—"))
 
 
-def resolve_thread(cfg: dict, project_key: str) -> tuple[int, str]:
+def resolve_project(cfg: dict, project_key: str) -> tuple[dict, str]:
     """
-    thread_id проекта. Возврат (thread, reason): reason '' — нашли,
+    Данные проекта для маршрутизации. Возврат (meta, reason): reason '' — нашли,
     'unmapped' — привязки нет, 'rest_error' — /projects недоступен (НЕ вина проекта,
     поэтому Менеджера таким не будим).
     """
     age = time.monotonic() - _last_refresh
-    thread = _project_threads.get(project_key, 0)
-    # Карта свежая и ключ найден — ничего не делаем. TTL нужен для случая «топик у уже
-    # привязанного проекта ПОМЕНЯЛИ»: промаха не будет, и без протухания карта
-    # держала бы старый thread до рестарта службы.
-    if thread and age < int(cfg.get("projects_ttl", 300)):
-        return thread, ""
+    meta = _project_meta.get(project_key)
+    # Карта свежая и ключ найден — ничего не делаем. TTL нужен для случая «топик или
+    # флаг стадии у уже привязанного проекта ПОМЕНЯЛИ»: промаха не будет, и без
+    # протухания карта держала бы старые значения до рестарта службы.
+    if meta and age < int(cfg.get("projects_ttl", 300)):
+        return meta, ""
 
-    if not thread and age < int(cfg.get("projects_refresh_min_interval", 60)):
-        return 0, "unmapped"
+    if not meta and age < int(cfg.get("projects_refresh_min_interval", 60)):
+        return {}, "unmapped"
 
     try:
         refresh_projects(cfg)
     except Exception as exc:  # noqa: BLE001 — сеть/токен: карта в памяти продолжает работать
         log(f"не удалось обновить карту проектов: {exc}")
         # Протухшая, но валидная привязка лучше пропущенного события.
-        return (thread, "") if thread else (0, "rest_error")
+        return (meta, "") if meta else ({}, "rest_error")
 
-    thread = _project_threads.get(project_key, 0)
-    return (thread, "") if thread else (0, "unmapped")
+    meta = _project_meta.get(project_key)
+    return (meta, "") if meta else ({}, "unmapped")
 
 
 # ── Task override: временный топик задачи ───────────────────────────────────────
@@ -293,79 +346,97 @@ def task_override_thread(cfg: dict, event: dict) -> tuple[int, str, str]:
     return thread, reason, ("" if raw is None else str(raw))
 
 
+# Шаблоны триггера по ключу «<действие>_<роль>». Стадия входит в текст как ЗНАЧЕНИЕ
+# ({to}), а не как ветка кода: что именно значит «plan» или «review», знают люди —
+# агент прочитает это в карточке. Переопределяются в [texts] конфига по тем же ключам.
+TEXT_DEFAULTS = {
+    "move_executor": ("Задача {tag} «{title}» переведена в стадию «{to}» ({actor}) — ты исполнитель, "
+                      "следующий ход твой. Прочитай карточку в mxBoard, пойми, что ждут на этой "
+                      "стадии, сделай работу и переведи карточку дальше с комментарием."),
+    "move_manager": ("Исполнитель перевёл задачу {tag} «{title}» в стадию «{to}». Проверь результат "
+                     "в карточке mxBoard и сделай следующий ход: принять, вернуть с замечаниями "
+                     "или закрыть."),
+    "comment_executor": ("Новый комментарий к задаче {tag} «{title}» от {actor}: {preview} "
+                         "Ты исполнитель — учти в работе и ответь комментарием в mxBoard."),
+    "comment_manager": ("Исполнитель прокомментировал задачу {tag} «{title}» ({actor}): {preview} "
+                        "Ответь в карточке mxBoard или сделай следующий ход."),
+}
+
+
 def compose_text(cfg: dict, role: str, event: dict) -> str:
     num = event.get("num") or ("#" + str(event.get("task_id")))
     tag = num if str(num).startswith("#") else "#" + str(num)
-    title = event.get("title") or ""
-    action = event.get("action")
-    to = event.get("to") or ""
-    actor = event.get("actor") or ""
-
-    # Шаблоны можно переопределить в [texts] конфига по ключу action/стадии.
+    action = str(event.get("action") or "")
+    fields = {
+        "tag": tag,
+        "title": event.get("title") or "",
+        "actor": event.get("actor") or "",
+        "to": str(event.get("to") or event.get("task_stage") or ""),
+        "preview": (event.get("note") or "").strip(),
+        "action": action,
+    }
+    key = f"{action}_{role}"
     texts = cfg.get("texts") or {}
-
-    if action == "create":
-        default = (f"Новая задача {tag} «{title}» назначена на тебя (исполнитель). "
-                   f"Прочитай карточку в mxBoard и возьми в работу.")
-        return texts.get("create", default).format(tag=tag, title=title, actor=actor, to=to)
-
-    if action == "comment":
-        preview = (event.get("note") or "").strip()
-        default = (f"Новый комментарий к задаче {tag} «{title}» от {actor}: {preview} "
-                   f"Ответь/учти в работе.")
-        return texts.get("comment", default).format(tag=tag, title=title, actor=actor, preview=preview)
-
-    if action == "move":
-        key = f"move_{to}"
-        if key in texts:
-            return texts[key].format(tag=tag, title=title, actor=actor, to=to)
-        stage_defaults = {
-            "to_start": (f"Задача {tag} «{title}» открыта в работу (to_start) — ты исполнитель. "
-                         f"Прочитай карточку в mxBoard, изучи задачу и вынеси план работ: "
-                         f"опиши его в комментарии и переведи карточку в стадию plan."),
-            "plan": f"Задача {tag} «{title}» перешла в стадию plan. Проверь план и одобри или скорректируй.",
-            "confirm": f"Задача {tag} «{title}»: план согласован (confirm). Реализуй его.",
-            "review": (f"Задача {tag} «{title}» на ревью. Сделай код-ревью; "
-                       f"если есть замечания — верни задачу в in_progress с комментарием."),
-            "in_progress": f"Задача {tag} «{title}» вернулась в работу (in_progress). Продолжай.",
-        }
-        return stage_defaults.get(to, f"Задача {tag} «{title}» перешла в стадию «{to}».")
-
-    return f"Событие «{action}» по задаче {tag} «{title}»."
+    tpl = texts.get(key) or TEXT_DEFAULTS.get(key, "Событие «{action}» по задаче {tag} «{title}».")
+    return tpl.format(**fields)
 
 
-def targets_for_event(cfg: dict, rules: dict, event: dict, thread: int) -> list[tuple[int, str]]:
+def targets_for_event(cfg: dict, event: dict, meta: dict) -> list[tuple[int, str, str]]:
     """
-    Список (thread_id, text) для события в уже известном топике проекта. Пусто —
-    событие не требует уведомления (стадия без правила, комментарий сам себе).
+    Список (thread_id, text, role) для события. Пусто — будить некого.
+
+    Правило одно на оба события (`move` и `comment`): кто сделал ход, тот ход и
+    закончил — будим ВТОРОГО участника задачи. Названия промежуточных стадий в
+    решении не участвуют вообще; молчат только начальная и финальная стадии, чьи
+    ключи приходят из данных доски (meta), а не из кода.
     """
     action = event.get("action")
-
-    # Создание задачи никого не будит: карточка падает в бэклог, где постановка ещё
-    # дорабатывается. Агента открывает автор переводом в `to_start`.
-    if action == "create":
+    # `create` никого не будит: карточка падает в начальную стадию, где постановка ещё
+    # дорабатывается. Работу открывает первый ручной ход автора.
+    if action not in ("move", "comment"):
         return []
 
-    if action == "move":
-        role = rules.get(event.get("to") or "")
-        return [(thread, compose_text(cfg, role, event))] if role else []
+    # Для `move` стадия события — целевая колонка; для `comment` — текущая стадия
+    # карточки (REST отдаёт её с mxBoard 2.4.1). Пустая — старая версия пакета: тогда
+    # не гейтим, иначе молча оглохнем на всех проектах.
+    stage = str(event.get("to") or event.get("task_stage") or "").strip()
+    silent = {s for s in (meta.get("start_stage"), meta.get("final_stage")) if s}
+    if stage and stage in silent:
+        return []
 
-    if action == "comment":
-        # Стадия карточки на момент события (REST отдаёт её с mxBoard 2.4.1). Пустая —
-        # старая версия пакета: тогда не гейтим, иначе молча оглохнем на всех проектах.
-        stage = (event.get("task_stage") or "").strip()
-        if stage and (stage in STAGES_BEFORE_START or stage in STAGES_CLOSED):
+    actor = int(event.get("actor_id") or 0)
+    author = int(event.get("author_id") or 0)
+    assignee = int(event.get("assignee_id") or 0)
+
+    if not assignee:
+        log(f"ev#{event.get('id')}: у задачи {event.get('num')} нет исполнителя — будить некого")
+        return []
+    if author == assignee:
+        # Задача сама на себя: второго участника не существует, handoff'а нет.
+        return []
+
+    if actor == assignee:
+        role = ROLE_MANAGER
+    else:
+        if actor != author:
+            # Оператор или третий участник доски. Сторонний ход — это почти всегда
+            # вводная в работу, а не приёмка, поэтому адресат — исполнитель.
+            log(f"ev#{event.get('id')}: actor={actor} не автор и не исполнитель задачи "
+                f"{event.get('num')} — будим исполнителя")
+        role = ROLE_EXECUTOR
+
+    text = compose_text(cfg, role, event)
+
+    if role == ROLE_MANAGER:
+        # Менеджер всегда в своём топике: ни дефолт проекта, ни временный топик задачи
+        # ему не подходят — он ведёт все проекты сразу.
+        manager_thread = int(cfg.get("manager_thread", 0) or 0)
+        if not manager_thread:
+            log(f"ev#{event.get('id')}: некуда будить Менеджера (manager_thread не задан)")
             return []
+        return [(manager_thread, text, role)]
 
-        actor = int(event.get("actor_id") or 0)
-        author = int(event.get("author_id") or 0)
-        assignee = int(event.get("assignee_id") or 0)
-        # Дёргаем, если есть участник (автор/исполнитель), который коммент НЕ писал.
-        # Обе роли живут в одном топике проекта, поэтому job ровно один.
-        has_recipient = (author and author != actor) or (assignee and assignee != actor)
-        return [(thread, compose_text(cfg, "executor", event))] if has_recipient else []
-
-    return []
+    return [(int(meta.get("thread") or 0), text, role)]
 
 
 def enqueue(db_path: str, chat_id: int, thread_id: int, text: str) -> int:
@@ -454,7 +525,7 @@ def alert_manager(cfg: dict, event: dict, sent_this_pass: int, kind: str = "unma
     return True
 
 
-def process_once(cfg: dict, rules: dict) -> int:
+def process_once(cfg: dict) -> int:
     since = read_cursor(cfg)
     data = fetch_events(cfg, since)
     events = data.get("events") or []
@@ -471,7 +542,7 @@ def process_once(cfg: dict, rules: dict) -> int:
     for ev in events:
         ev_id = int(ev.get("id") or 0)
         try:
-            thread, reason = resolve_thread(cfg, str(ev.get("project_key") or ""))
+            meta, reason = resolve_project(cfg, str(ev.get("project_key") or ""))
             if reason == "rest_error":
                 # REST недоступен — это не «проект не привязан». Менеджера не будим,
                 # но и курсор не двигаем: событие переиграется на следующем проходе.
@@ -482,10 +553,11 @@ def process_once(cfg: dict, rules: dict) -> int:
                 if alert_manager(cfg, ev, alerts):
                     alerts += 1
             else:
-                targets = targets_for_event(cfg, rules, ev, thread)
-                # Временный топик задачи спрашиваем ТОЛЬКО когда job реально будет —
-                # иначе каждое проходное событие ленты стоило бы лишнего HTTP.
-                if targets:
+                targets = targets_for_event(cfg, ev, meta)
+                # Временный топик задачи спрашиваем ТОЛЬКО когда job реально будет и
+                # только ради исполнителя: Менеджеру override не адресован, а лишний
+                # HTTP на каждое проходное событие ленты не нужен.
+                if any(role == ROLE_EXECUTOR for _, _, role in targets):
                     override, ov_reason, ov_raw = task_override_thread(cfg, ev)
                     if ov_reason == "invalid":
                         # Тихий откат в дефолт запустил бы задачу не в том топике —
@@ -496,10 +568,11 @@ def process_once(cfg: dict, rules: dict) -> int:
                         targets = []
                     elif override:
                         log(f"ev#{ev_id}: {TASK_THREAD_FIELD}={override} — временный топик "
-                            f"вместо дефолтного {thread}")
-                        targets = [(override, text) for _, text in targets]
+                            f"вместо дефолтного {meta.get('thread')}")
+                        targets = [(override if role == ROLE_EXECUTOR else th, text, role)
+                                   for th, text, role in targets]
 
-                for thread_id, text in targets:
+                for thread_id, text, _role in targets:
                     if dry:
                         log(f"[dry] job → thread {thread_id}: {text[:80]}")
                     else:
@@ -525,7 +598,6 @@ def process_once(cfg: dict, rules: dict) -> int:
 
 def main() -> None:
     cfg = load_config()
-    rules = {**DEFAULT_RULES, **(cfg.get("rules") or {})}
     interval = int(cfg.get("poll_interval", 15))
     once = "--once" in sys.argv or bool(cfg.get("once", False))
 
@@ -541,7 +613,7 @@ def main() -> None:
 
     while True:
         try:
-            n = process_once(cfg, rules)
+            n = process_once(cfg)
             if n:
                 log(f"обработано заданий: {n}")
         except urllib.error.URLError as exc:
