@@ -80,6 +80,11 @@ EXECUTOR_REPORT_INSTRUCTION = (
     "с результатом: что сделано, что проверено и какие ограничения остались."
 )
 
+DEFAULT_COMMENT_DEBOUNCE_SECONDS = 20
+DEFAULT_COMMENT_MOVE_COALESCE_SECONDS = 120
+START_ACK_RE = re.compile(r"^начал[а]? выполнение[.!]?$", re.IGNORECASE)
+
+
 def config_candidates() -> list:
     """
     Порядок поиска конфига. `--config PATH` — первым, чтобы изолированный прогон
@@ -477,6 +482,67 @@ def targets_for_event(cfg: dict, event: dict, meta: dict) -> list[tuple[int, str
     return [(int(meta.get("thread") or 0), text, role)]
 
 
+def event_task_key(event: dict) -> str:
+    """Стабильный ключ задачи внутри batch: task_id предпочтительнее человеко-num."""
+    task_id = int(event.get("task_id") or 0)
+    return f"id:{task_id}" if task_id else f"num:{event.get('num') or ''}"
+
+
+def coalesced_comment_ids(events: list[dict], window_seconds: int = DEFAULT_COMMENT_MOVE_COALESCE_SECONDS) -> set[int]:
+    """
+    Комментарий и сразу следующий move — один логический handoff.
+
+    Агенты обычно пишут пояснение и тут же двигают карточку. Если будить на оба
+    события, второй trigger догоняет адресата уже после смены стадии и создаёт
+    самоподдерживающийся шум. Оставляем move: в нём есть целевая стадия и её prompt.
+    """
+    moved_after: dict[tuple[str, int], int] = {}
+    skipped: set[int] = set()
+    for event in reversed(events):
+        action = str(event.get("action") or "")
+        key = (event_task_key(event), int(event.get("actor_id") or 0))
+        if action == "move":
+            moved_after[key] = int(event.get("createdon") or 0)
+        elif action == "comment" and key in moved_after:
+            ev_id = int(event.get("id") or 0)
+            comment_ts = int(event.get("createdon") or 0)
+            move_ts = moved_after[key]
+            close_enough = (
+                comment_ts <= 0 or move_ts <= 0 or window_seconds <= 0
+                or 0 <= move_ts - comment_ts <= window_seconds
+            )
+            if ev_id and close_enough:
+                skipped.add(ev_id)
+    return skipped
+
+
+def is_start_ack_comment(event: dict) -> bool:
+    """Технический ack исполнителя не является handoff'ом автору."""
+    if str(event.get("action") or "") != "comment":
+        return False
+    if int(event.get("actor_id") or 0) != int(event.get("assignee_id") or 0):
+        return False
+    return bool(START_ACK_RE.fullmatch((event.get("note") or "").strip()))
+
+
+def should_defer_comment(cfg: dict, event: dict, now: float | None = None) -> bool:
+    """
+    Задержать свежий одиночный comment, чтобы успеть схлопнуть пару comment+move.
+
+    Cursor линейный: если comment уже обработан, следующий move не сможет отменить
+    созданный trigger. Поэтому свежие comment'ы без видимого move держим короткое окно.
+    """
+    if str(event.get("action") or "") != "comment":
+        return False
+    createdon = int(event.get("createdon") or 0)
+    if createdon <= 0:
+        return False
+    debounce = int(cfg.get("comment_debounce_seconds", DEFAULT_COMMENT_DEBOUNCE_SECONDS))
+    if debounce <= 0:
+        return False
+    return (now if now is not None else time.time()) - createdon < debounce
+
+
 def enqueue_trigger(db_path: str, chat_id: int, thread_id: int, text: str,
                     source: str = "mxboard") -> int:
     now = datetime.now(timezone.utc).isoformat()
@@ -577,10 +643,27 @@ def process_once(cfg: dict) -> int:
     delivered = 0
     alerts = 0
     interrupted = False
+    skipped_comments = coalesced_comment_ids(
+        events,
+        int(cfg.get("comment_move_coalesce_seconds", DEFAULT_COMMENT_MOVE_COALESCE_SECONDS)),
+    )
 
     for ev in events:
         ev_id = int(ev.get("id") or 0)
         try:
+            if ev_id in skipped_comments:
+                log(f"ev#{ev_id}: comment схлопнут с последующим move этой же задачи/актора")
+                write_cursor(cfg, ev_id)
+                continue
+            if is_start_ack_comment(ev):
+                log(f"ev#{ev_id}: технический стартовый ack исполнителя — trigger не нужен")
+                write_cursor(cfg, ev_id)
+                continue
+            if should_defer_comment(cfg, ev):
+                log(f"ev#{ev_id}: свежий comment — жду возможный move для схлопывания")
+                interrupted = True
+                break
+
             meta, reason = resolve_project(cfg, str(ev.get("project_key") or ""))
             if reason == "rest_error":
                 # REST недоступен — это не «проект не привязан». Менеджера не будим,

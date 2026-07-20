@@ -10,6 +10,7 @@
 
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -231,6 +232,38 @@ check("comment без стадии будит (старый пакет)",
       len(targets(action="comment", to="", task_stage="")), 1)
 
 
+print("\ncoalesce/debounce (comment+move не даёт повторный trigger):")
+check("comment перед move той же задачи/актора схлопывается",
+      poller.coalesced_comment_ids([
+          ev(id=101, action="comment", actor_id=MANAGER, note="пояснение"),
+          ev(id=102, action="move", actor_id=MANAGER, to="to_start"),
+      ]),
+      {101})
+check("comment другого актора не схлопывается",
+      poller.coalesced_comment_ids([
+          ev(id=103, action="comment", actor_id=MANAGER),
+          ev(id=104, action="move", actor_id=EXECUTOR),
+      ]),
+      set())
+check("старый comment перед поздним move не схлопывается",
+      poller.coalesced_comment_ids([
+          ev(id=105, action="comment", actor_id=MANAGER, createdon=1000),
+          ev(id=106, action="move", actor_id=MANAGER, createdon=2000),
+      ]),
+      set())
+check("стартовый ack исполнителя молчит",
+      poller.is_start_ack_comment(ev(action="comment", actor_id=EXECUTOR, note="Начала выполнение.")),
+      True)
+check("свежий comment ждёт debounce-окно",
+      poller.should_defer_comment(CFG, ev(action="comment", createdon=int(time.time()) - 5),
+                                  now=time.time()),
+      True)
+check("старый comment не задерживается",
+      poller.should_defer_comment(CFG, ev(action="comment", createdon=int(time.time()) - 60),
+                                  now=time.time()),
+      False)
+
+
 print("\nprocess_once (приоритет override -> default -> alert):")
 STATE = "/tmp/poller-test-cursor"
 real_enqueue_trigger = poller.enqueue_trigger
@@ -278,6 +311,18 @@ check("валидный override -> временный топик",
 check("мусорный override -> алерт, задача НЕ запущена",
       run([ev(id=12)], {"execution_thread": "тред"}, {"mxboard": 9411}),
       [(42, "alert")])
+
+check("comment+move одним актором -> только move-trigger",
+      run([
+          ev(id=18, action="comment", actor_id=MANAGER, note="запуск"),
+          ev(id=19, action="move", actor_id=MANAGER, to="to_start"),
+      ], {"execution_thread": ""}, {"mxboard": 9411}),
+      [(9411, "trigger")])
+
+check("чистый ack исполнителя -> trigger не нужен",
+      run([ev(id=20, action="comment", actor_id=EXECUTOR, note="начал выполнение")],
+          {"execution_thread": ""}, {"mxboard": 9411}),
+      [])
 
 check("REST задачи упал -> дефолт проекта, не алерт",
       run([ev(id=13)], RuntimeError("boom"), {"mxboard": 9411}),
