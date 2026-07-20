@@ -1,5 +1,5 @@
 [Unit]
-Description=jarvis-mxboard-poller — мост mxBoard → Jarvis notices
+Description=jarvis-mxboard-poller — мост mxBoard → Jarvis triggers
 After=network-online.target
 Wants=network-online.target
 
