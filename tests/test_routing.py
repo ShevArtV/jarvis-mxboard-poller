@@ -40,7 +40,16 @@ CFG = {
 # Стадии проекта приходят из ДАННЫХ доски (флаги is_initial/is_final колонок), а не из
 # кода поллера. В тестах имена намеренно НЕ совпадают с боевыми `backlog`/`done`: если
 # где-то остался хардкод, эти кейсы его вскроют.
-META = {"thread": 9411, "project_id": 7, "start_stage": "inbox", "final_stage": "closed"}
+META = {
+    "thread": 9411,
+    "project_id": 7,
+    "start_stage": "inbox",
+    "final_stage": "closed",
+    "stage_descriptions": {
+        "plan": "Сохрани план в файл и покажи оператору краткое резюме.",
+        "in_progress": "Действуй по согласованному плану.",
+    },
+}
 
 # author_id=1 — Менеджер (автор задачи), assignee_id=2 — исполнитель.
 MANAGER, EXECUTOR, OUTSIDER = 1, 2, 99
@@ -118,6 +127,13 @@ check("колонок нет -> пусто", poller.parse_stage_flags([]), ("", 
 check("колонка без ключа игнорируется",
       poller.parse_stage_flags([{"key": "", "is_initial": True}, {"key": "s", "is_initial": True}]),
       ("s", ""))
+check("описания стадий",
+      poller.parse_stage_descriptions([
+          {"key": "plan", "description": "План"},
+          {"key": "review", "description": ""},
+          {"key": "", "description": "без ключа"},
+      ]),
+      {"plan": "План"})
 
 
 print("\nproject_stages (доска -> конфиг -> не гейтим):")
@@ -159,6 +175,14 @@ check("executor prompt требует комментарий в карточке
 check("manager prompt не получает executor-инструкцию",
       "после завершения текущего хода" in poller.compose_text(CFG, "manager", ev()).lower(),
       False)
+check("prompt стадии подмешивается адресату",
+      "Сохрани план в файл" in poller.compose_text(
+          CFG, "manager", ev(action="move", to="plan", actor_id=EXECUTOR), META),
+      True)
+check("prompt стадии заменяет общий executor fallback",
+      "после завершения текущего хода" in poller.compose_text(
+          CFG, "executor", ev(action="move", to="in_progress", actor_id=MANAGER), META).lower(),
+      False)
 
 # AC 1-3: события, которые не создают trigger.
 check("create не будит", targets(action="create"), [])
@@ -173,7 +197,7 @@ check("неизвестное действие не будит", targets(action=
 # AC 4-7: handoff по автору действия.
 check("move Менеджера -> исполнитель в топик проекта",
       targets(action="move", actor_id=MANAGER), [(9411, poller.compose_text(
-          CFG, "executor", ev(action="move", actor_id=MANAGER)), "executor")])
+          CFG, "executor", ev(action="move", actor_id=MANAGER), META), "executor")])
 check("move исполнителя -> Менеджер в manager_thread",
       [(t, r) for t, _, r in targets(action="move", actor_id=EXECUTOR)],
       [(42, "manager")])

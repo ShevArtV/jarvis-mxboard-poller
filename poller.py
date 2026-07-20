@@ -16,9 +16,10 @@ Poller НЕ создаёт Jarvis job: job-обёртка сама шлёт сл
 при ответе или interrupt, а для mxBoard-задач источник истины — комментарии карточки.
 
 Маршрутизация — по типу события и АВТОРУ действия, а не по названию стадии.
-Названия промежуточных стадий (`plan`, `confirm`, `review`, …) для поллера ничего не
-значат: они нужны людям, чтобы понимать состояние карточки. Кто должен сделать
-следующий ход, определяется тем, кто сделал предыдущий:
+Названия промежуточных стадий (`plan`, `confirm`, `review`, …) для поллера не
+участвуют в маршрутизации: кто должен сделать следующий ход, определяется тем, кто
+сделал предыдущий. При этом описание целевой стадии (`description`) считается prompt'ом
+для адресата trigger'а и подмешивается в текст запуска:
   - create                    → никого (постановка вызревает в начальной стадии)
   - move / comment от автора   → будим исполнителя (assignee)
   - move / comment от исполнителя → будим Менеджера (автора задачи)
@@ -220,19 +221,33 @@ def parse_stage_flags(columns) -> tuple[str, str]:
     return start, final
 
 
-def project_stages(cfg: dict, project_id: int, project_key: str) -> tuple[str, str]:
+def parse_stage_descriptions(columns) -> dict[str, str]:
+    """Колонки проекта → {stage_key: description} без пустых описаний."""
+    out: dict[str, str] = {}
+    for col in columns or []:
+        key = str(col.get("key") or "")
+        description = str(col.get("description") or "").strip()
+        if key and description:
+            out[key] = description
+    return out
+
+
+def project_stage_data(cfg: dict, project_id: int, project_key: str) -> tuple[str, str, dict[str, str]]:
     """
-    Ключи начальной и финальной стадии проекта. Основной источник — доска
-    (GET /projects/{id}/columns), конфиг — только страховка.
+    Метаданные стадий проекта. Основной источник — доска (GET /projects/{id}/columns),
+    конфиг — только страховка для стартовой/финальной стадии.
 
     Не смогли определить ни там, ни там → ('', '') и запись в лог. Гейта не будет:
     лишний trigger виден, а пропущенный запуск не виден никому —
     та же логика, что для события без task_stage.
     """
     start = final = ""
+    descriptions: dict[str, str] = {}
     if project_id:
         try:
-            start, final = parse_stage_flags(rest_get(cfg, f"projects/{project_id}/columns"))
+            columns = rest_get(cfg, f"projects/{project_id}/columns")
+            start, final = parse_stage_flags(columns)
+            descriptions = parse_stage_descriptions(columns)
         except Exception as exc:  # noqa: BLE001 — сеть/права: падаем на конфиг
             log(f"проект «{project_key}»: не удалось прочитать колонки: {exc}")
 
@@ -241,6 +256,12 @@ def project_stages(cfg: dict, project_id: int, project_key: str) -> tuple[str, s
     if not start and not final:
         log(f"проект «{project_key}»: ни доска, ни конфиг не задают начальную/финальную "
             f"стадию — гейт стадий отключён, будят все события")
+    return start, final, descriptions
+
+
+def project_stages(cfg: dict, project_id: int, project_key: str) -> tuple[str, str]:
+    """Backward-compatible helper for tests and callers that need only silent gates."""
+    start, final, _descriptions = project_stage_data(cfg, project_id, project_key)
     return start, final
 
 
@@ -255,9 +276,10 @@ def refresh_projects(cfg: dict) -> None:
             continue
         key = str(p.get("key") or "")
         project_id = int(p.get("id") or 0)
-        start, final = project_stages(cfg, project_id, key)
+        start, final, descriptions = project_stage_data(cfg, project_id, key)
         fresh[key] = {"thread": thread, "project_id": project_id,
-                      "start_stage": start, "final_stage": final}
+                      "start_stage": start, "final_stage": final,
+                      "stage_descriptions": descriptions}
     _project_meta.clear()
     _project_meta.update(fresh)
     log("карта проектов обновлена: " + (", ".join(
@@ -351,9 +373,9 @@ def task_override_thread(cfg: dict, event: dict) -> tuple[int, str, str]:
     return thread, reason, ("" if raw is None else str(raw))
 
 
-# Шаблоны триггера по ключу «<действие>_<роль>». Стадия входит в текст как ЗНАЧЕНИЕ
-# ({to}), а не как ветка кода: что именно значит «plan» или «review», знают люди —
-# агент прочитает это в карточке. Переопределяются в [texts] конфига по тем же ключам.
+# Шаблоны триггера по ключу «<действие>_<роль>». Стадия входит в текст как значение
+# ({to}); инструкция для конкретной стадии приходит из mxBoard column.description и
+# добавляется ниже отдельным блоком. Переопределяются в [texts] конфига по тем же ключам.
 TEXT_DEFAULTS = {
     "move_executor": ("Задача {tag} «{title}» переведена в стадию «{to}» ({actor}) — ты исполнитель, "
                       "следующий ход твой. Прочитай карточку в mxBoard, пойми, что ждут на этой "
@@ -367,23 +389,32 @@ TEXT_DEFAULTS = {
 }
 
 
-def compose_text(cfg: dict, role: str, event: dict) -> str:
+def compose_text(cfg: dict, role: str, event: dict, meta: dict | None = None) -> str:
     num = event.get("num") or ("#" + str(event.get("task_id")))
     tag = num if str(num).startswith("#") else "#" + str(num)
     action = str(event.get("action") or "")
+    stage = str(event.get("to") or event.get("task_stage") or "")
+    stage_prompt = ""
+    if meta:
+        descriptions = meta.get("stage_descriptions") or {}
+        if isinstance(descriptions, dict):
+            stage_prompt = str(descriptions.get(stage) or "").strip()
     fields = {
         "tag": tag,
         "title": event.get("title") or "",
         "actor": event.get("actor") or "",
-        "to": str(event.get("to") or event.get("task_stage") or ""),
+        "to": stage,
         "preview": (event.get("note") or "").strip(),
         "action": action,
+        "stage_prompt": stage_prompt,
     }
     key = f"{action}_{role}"
     texts = cfg.get("texts") or {}
     tpl = texts.get(key) or TEXT_DEFAULTS.get(key, "Событие «{action}» по задаче {tag} «{title}».")
     text = tpl.format(**fields)
-    if role == ROLE_EXECUTOR and EXECUTOR_REPORT_INSTRUCTION not in text:
+    if stage_prompt and stage_prompt not in text:
+        text += f"\n\nИнструкция стадии «{stage}»:\n{stage_prompt}"
+    if role == ROLE_EXECUTOR and not stage_prompt and EXECUTOR_REPORT_INSTRUCTION not in text:
         text += EXECUTOR_REPORT_INSTRUCTION
     return text
 
@@ -432,7 +463,7 @@ def targets_for_event(cfg: dict, event: dict, meta: dict) -> list[tuple[int, str
                 f"{event.get('num')} — будим исполнителя")
         role = ROLE_EXECUTOR
 
-    text = compose_text(cfg, role, event)
+    text = compose_text(cfg, role, event, meta)
 
     if role == ROLE_MANAGER:
         # Менеджер всегда в своём топике: ни дефолт проекта, ни временный топик задачи
