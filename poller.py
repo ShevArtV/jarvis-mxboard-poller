@@ -31,6 +31,15 @@ Watcher Jarvis подхватывает pending job и запускает аге
 БЕЗ рестарта службы — достаточно отредактировать описание в UI mxBoard.
 Роли executor/manager идут в один топик проекта, различаясь текстом-триггером.
 
+Временный топик задачи. Один постоянный топик на проект плохо держит параллельную
+работу: пока в нём идёт объёмная фича, срочный багфикс ждать не должен. Поэтому у
+задачи есть необязательное поле `execution_thread` — если оно заполнено валидным
+thread_id, job уходит туда вместо дефолтного топика проекта. Значение читается из
+GET /tasks/{num} (событие журнала полей задачи не несёт). Приоритет:
+    task.execution_thread → project.description → алерт Менеджеру
+Пустое поле — штатный fallback на дефолт проекта; заполненное мусором НЕ падает в
+дефолт молча, а даёт алерт: карточка явно просилась в другой топик.
+
 Если привязки нет ни в карте, ни после обновления — событие не теряется молча:
 поллер ставит job в топик Менеджера с ev_id/project_key/num/action, чтобы можно
 было заполнить описание и при необходимости переиграть событие вручную.
@@ -54,11 +63,25 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-CONFIG_CANDIDATES = [
-    os.environ.get("POLLER_CONFIG"),
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.toml"),
-    os.path.expanduser("~/.config/jarvis-mxboard-poller/config.toml"),
-]
+def config_candidates() -> list:
+    """
+    Порядок поиска конфига. `--config PATH` — первым, чтобы изолированный прогон
+    (смоук на копии с dry_run) не мог молча взять боевой config.toml: ровно это
+    однажды и случилось — «сухой» тест создал реальный job.
+    """
+    explicit = None
+    argv = sys.argv[1:]
+    for i, arg in enumerate(argv):
+        if arg == "--config" and i + 1 < len(argv):
+            explicit = argv[i + 1]
+        elif arg.startswith("--config="):
+            explicit = arg.split("=", 1)[1]
+    return [
+        explicit,
+        os.environ.get("POLLER_CONFIG"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.toml"),
+        os.path.expanduser("~/.config/jarvis-mxboard-poller/config.toml"),
+    ]
 
 # Роль, назначаемая по ключу целевой колонки (move) и псевдо-ключу 'create'.
 # Правила «стадия → кого будим». Ключ `create` намеренно отсутствует: постановка задачи
@@ -87,7 +110,7 @@ def log(msg: str) -> None:
 
 
 def load_config() -> dict:
-    for path in CONFIG_CANDIDATES:
+    for path in config_candidates():
         if path and os.path.isfile(path):
             with open(path, "rb") as fh:
                 cfg = tomllib.load(fh)
@@ -212,6 +235,64 @@ def resolve_thread(cfg: dict, project_key: str) -> tuple[int, str]:
     return (thread, "") if thread else (0, "unmapped")
 
 
+# ── Task override: временный топик задачи ───────────────────────────────────────
+# Дефолт проекта плохо держит параллельные задачи: если в основном топике идёт
+# объёмная фича, срочный багфикс должен стартовать немедленно, а не ждать агента.
+# Поэтому у задачи есть необязательное поле `execution_thread` — временный топик,
+# который Менеджер создаёт вручную и вписывает в карточку.
+#
+# Читаем его из GET /tasks/{num}: событие журнала полей задачи не несёт, а
+# `taskDetail()` отдаёт `fields` целиком. Так поле остаётся ОБЫЧНЫМ полем типа
+# задачи (запись в БД) — правки пакета и релизного цикла не требуется.
+
+TASK_THREAD_FIELD = "execution_thread"
+
+
+def parse_execution_thread(raw) -> tuple[int, str]:
+    """
+    Значение поля задачи → (thread, reason).
+
+    reason: '' — валидный override; 'empty' — поля нет/пусто (нормальный fallback
+    на дефолт проекта); 'invalid' — заполнено мусором.
+
+    Мусор НЕ уходит в дефолт молча: карточка явно пыталась в другой топик, и тихая
+    подмена адресата хуже, чем алерт (ToR, «Поведение poller»).
+    """
+    if raw is None:
+        return 0, "empty"
+    text = str(raw).strip()
+    if not text:
+        return 0, "empty"
+    if not re.fullmatch(r"\d+", text) or int(text) <= 0:
+        return 0, "invalid"
+    return int(text), ""
+
+
+def task_override_thread(cfg: dict, event: dict) -> tuple[int, str, str]:
+    """
+    Временный топик задачи, если задан. (thread, reason, raw): reason как у
+    parse_execution_thread, raw — исходное значение поля (нужно в тексте алерта,
+    чтобы Менеджер видел, что именно вписано, и не ходил за этим в карточку).
+
+    Недоступный REST → 'empty': сетевой сбой не повод отменять запуск задачи,
+    уходим в дефолт проекта (та же логика, что для протухшей карты проектов).
+    """
+    ref = str(event.get("num") or event.get("task_id") or "").strip()
+    if not ref:
+        return 0, "empty", ""
+    try:
+        data = rest_get(cfg, "tasks/" + urllib.parse.quote(ref, safe="")) or {}
+    except Exception as exc:  # noqa: BLE001 — сеть/права: деградируем в дефолт проекта
+        log(f"не удалось прочитать задачу {ref} ({TASK_THREAD_FIELD}): {exc} — беру дефолт проекта")
+        return 0, "empty", ""
+    fields = data.get("fields")
+    if not isinstance(fields, dict):
+        return 0, "empty", ""
+    raw = fields.get(TASK_THREAD_FIELD)
+    thread, reason = parse_execution_thread(raw)
+    return thread, reason, ("" if raw is None else str(raw))
+
+
 def compose_text(cfg: dict, role: str, event: dict) -> str:
     num = event.get("num") or ("#" + str(event.get("task_id")))
     tag = num if str(num).startswith("#") else "#" + str(num)
@@ -309,39 +390,59 @@ def enqueue(db_path: str, chat_id: int, thread_id: int, text: str) -> int:
 _alerted: dict[str, float] = {}
 
 
-def alert_manager(cfg: dict, event: dict, sent_this_pass: int) -> bool:
+def alert_manager(cfg: dict, event: dict, sent_this_pass: int, kind: str = "unmapped") -> bool:
     """
-    Разбудить Менеджера: проект не привязан. True — job поставлен (или сымитирован).
-    Гасится по project_key на alert_cooldown и потолком на один проход.
+    Разбудить Менеджера: маршрут не построен. True — job поставлен (или сымитирован).
+    Гасится на alert_cooldown и потолком на один проход.
+
+    kind='unmapped' — у проекта нет привязки; ключ гашения — project_key, потому что
+    причина одна на проект и Менеджеру нужен один тикет, а не пачка.
+    kind='bad_override' — у задачи кривой execution_thread; ключ гашения — сама
+    задача: чинить надо конкретную карточку, и соседние задачи проекта тут ни при чём.
     """
-    key = str(event.get("project_key") or "")
+    project_key = str(event.get("project_key") or "")
+    key = project_key if kind == "unmapped" else f"task:{event.get('num') or event.get('task_id')}"
     ev_id = int(event.get("id") or 0)
     now = time.monotonic()
     cooldown = int(cfg.get("alert_cooldown", 3600))
 
+    num = event.get("num") or ("#" + str(event.get("task_id")))
+    reason_log = (
+        f"no jarvis thread/project mapping for project_key={project_key}"
+        if kind == "unmapped"
+        else f"invalid {TASK_THREAD_FIELD} on task {num}"
+    )
+
     if now - _alerted.get(key, -1e9) < cooldown:
-        log(f"ev#{ev_id}: no jarvis thread/project mapping for project_key={key} "
-            f"— SKIPPED (алерт подавлен, cooldown)")
+        log(f"ev#{ev_id}: {reason_log} — SKIPPED (алерт подавлен, cooldown)")
         return False
 
     if sent_this_pass >= int(cfg.get("max_alerts_per_pass", 3)):
-        log(f"ev#{ev_id}: no jarvis thread/project mapping for project_key={key} "
-            f"— SKIPPED (потолок алертов за проход)")
+        log(f"ev#{ev_id}: {reason_log} — SKIPPED (потолок алертов за проход)")
         return False
 
     manager_thread = int(cfg.get("manager_thread", 0) or 0)
     if not manager_thread:
-        log(f"ev#{ev_id}: no jarvis thread/project mapping for project_key={key} "
-            f"— SKIPPED (manager_thread не задан, эскалация отключена)")
+        log(f"ev#{ev_id}: {reason_log} — SKIPPED (manager_thread не задан, эскалация отключена)")
         return False
 
-    num = event.get("num") or ("#" + str(event.get("task_id")))
-    text = (
-        f"mxBoard poller: не могу найти проект «{key}» для задачи {num} "
-        f"«{event.get('title') or ''}» (событие ev#{ev_id}, action={event.get('action')}). "
-        f"Укажите thread_id топика в описании проекта в mxBoard — описание целиком "
-        f"должно быть числом. Переиграть это событие: откатить курсор на {ev_id - 1}."
-    )
+    if kind == "unmapped":
+        text = (
+            f"mxBoard poller: не могу найти проект «{project_key}» для задачи {num} "
+            f"«{event.get('title') or ''}» (событие ev#{ev_id}, action={event.get('action')}). "
+            f"Заполните описание проекта в mxBoard в формате «<путь к репозиторию>|<thread_id>», "
+            f"например /home/user/projects/myproject|9411 — путь нужен исполнителю, "
+            f"число после «|» поллеру. Переиграть это событие: откатить курсор на {ev_id - 1}."
+        )
+    else:
+        text = (
+            f"mxBoard poller: у задачи {num} «{event.get('title') or ''}» (проект «{project_key}», "
+            f"событие ev#{ev_id}, action={event.get('action')}) поле {TASK_THREAD_FIELD} заполнено "
+            f"неверно: «{event.get('_bad_override') or ''}». Ожидается целое положительное "
+            f"thread_id временного топика либо пустое значение (тогда задача уйдёт в дефолтный "
+            f"топик проекта). Задача НЕ запущена. Почините поле и переиграйте событие: "
+            f"откатить курсор на {ev_id - 1}."
+        )
 
     _alerted[key] = now
     if cfg.get("dry_run", False):
@@ -349,8 +450,7 @@ def alert_manager(cfg: dict, event: dict, sent_this_pass: int) -> bool:
     else:
         job_id = enqueue(os.path.expanduser(cfg["jarvis_db"]), int(cfg["default_chat_id"]),
                          manager_thread, text)
-        log(f"job#{job_id} → Менеджер (thread {manager_thread}): "
-            f"no jarvis thread/project mapping for project_key={key} (ev#{ev_id})")
+        log(f"job#{job_id} → Менеджер (thread {manager_thread}): {reason_log} (ev#{ev_id})")
     return True
 
 
@@ -382,7 +482,24 @@ def process_once(cfg: dict, rules: dict) -> int:
                 if alert_manager(cfg, ev, alerts):
                     alerts += 1
             else:
-                for thread_id, text in targets_for_event(cfg, rules, ev, thread):
+                targets = targets_for_event(cfg, rules, ev, thread)
+                # Временный топик задачи спрашиваем ТОЛЬКО когда job реально будет —
+                # иначе каждое проходное событие ленты стоило бы лишнего HTTP.
+                if targets:
+                    override, ov_reason, ov_raw = task_override_thread(cfg, ev)
+                    if ov_reason == "invalid":
+                        # Тихий откат в дефолт запустил бы задачу не в том топике —
+                        # ровно то, чего override должен был избежать. Молчать нельзя.
+                        ev["_bad_override"] = ov_raw
+                        if alert_manager(cfg, ev, alerts, kind="bad_override"):
+                            alerts += 1
+                        targets = []
+                    elif override:
+                        log(f"ev#{ev_id}: {TASK_THREAD_FIELD}={override} — временный топик "
+                            f"вместо дефолтного {thread}")
+                        targets = [(override, text) for _, text in targets]
+
+                for thread_id, text in targets:
                     if dry:
                         log(f"[dry] job → thread {thread_id}: {text[:80]}")
                     else:
