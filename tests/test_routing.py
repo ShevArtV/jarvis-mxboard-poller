@@ -269,8 +269,13 @@ STATE = "/tmp/poller-test-cursor"
 real_enqueue_trigger = poller.enqueue_trigger
 
 
+LAST_ROLES = []  # роли последнего прогона: Jarvis по ним режет ask_user исполнителю
+
+
 def run(events, fields_payload, projects_map, cfg_extra=None):
     sent = []
+    roles = LAST_ROLES
+    roles.clear()
     cfg = {**CFG, "state_file": STATE, "dry_run": False}
     cfg.update(cfg_extra or {})
 
@@ -289,8 +294,9 @@ def run(events, fields_payload, projects_map, cfg_extra=None):
         raise AssertionError("неожиданный путь " + path)
 
     poller.rest_get = fake_rest
-    poller.enqueue_trigger = lambda db, chat, thread, text, source="mxboard": (
-        sent.append((thread, "alert" if "mxBoard poller:" in text else "trigger")) or 1)
+    poller.enqueue_trigger = lambda db, chat, thread, text, source="mxboard", role=None: (
+        sent.append((thread, "alert" if "mxBoard poller:" in text else "trigger")) or
+        roles.append(role) or 1)
     poller._project_meta.clear()
     poller._last_refresh = 0.0
     poller._alerted.clear()
@@ -365,6 +371,17 @@ check("manager_thread=0 -> ни алерта, ни trigger",
       run([ev(id=30)], {"execution_thread": "плохо"}, {"mxboard": 9411},
           {"manager_thread": 0}),
       [])
+
+# Роль едет в agent_triggers.role: по ней Jarvis отключает ask_user исполнителю,
+# работающему по задаче доски (весь диалог — комментариями в карточке).
+run([ev(id=50)], {"execution_thread": ""}, {"mxboard": 9411})
+check("trigger исполнителю помечен ролью executor", LAST_ROLES, ["executor"])
+
+run([ev(id=51, actor_id=EXECUTOR)], {"execution_thread": ""}, {"mxboard": 9411})
+check("trigger Менеджеру помечен ролью manager", LAST_ROLES, ["manager"])
+
+run([ev(id=52)], {"execution_thread": "тред"}, {"mxboard": 9411})
+check("алерт Менеджеру помечен ролью manager", LAST_ROLES, ["manager"])
 
 poller.enqueue_trigger = real_enqueue_trigger
 

@@ -544,16 +544,32 @@ def should_defer_comment(cfg: dict, event: dict, now: float | None = None) -> bo
 
 
 def enqueue_trigger(db_path: str, chat_id: int, thread_id: int, text: str,
-                    source: str = "mxboard") -> int:
+                    source: str = "mxboard", role: str | None = None) -> int:
+    """role — кому адресован триггер (ROLE_EXECUTOR | ROLE_MANAGER).
+
+    Jarvis читает его в ask_user: исполнителю, работающему по задаче доски,
+    вопросы в чат запрещены — весь диалог идёт комментариями в карточке.
+    Колонка появилась в bot_state.db 2026-07-22; на неперезапущенном боте её
+    ещё нет, поэтому падаем обратно на INSERT без роли — потерять триггер
+    хуже, чем не проставить роль.
+    """
     now = datetime.now(timezone.utc).isoformat()
     conn = sqlite3.connect(db_path, timeout=15)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
-        cur = conn.execute(
-            "INSERT INTO agent_triggers(chat_id, thread_id, text, source, status, created_at) "
-            "VALUES (?, ?, ?, ?, 'pending', ?)",
-            (chat_id, thread_id, text, source, now),
-        )
+        try:
+            cur = conn.execute(
+                "INSERT INTO agent_triggers(chat_id, thread_id, text, source, role, "
+                "status, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                (chat_id, thread_id, text, source, role, now),
+            )
+        except sqlite3.OperationalError:
+            log("agent_triggers.role отсутствует — пишу триггер без роли")
+            cur = conn.execute(
+                "INSERT INTO agent_triggers(chat_id, thread_id, text, source, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'pending', ?)",
+                (chat_id, thread_id, text, source, now),
+            )
         conn.commit()
         return int(cur.lastrowid)
     finally:
@@ -625,7 +641,8 @@ def alert_manager(cfg: dict, event: dict, sent_this_pass: int, kind: str = "unma
         log(f"[dry] АЛЕРТ → Менеджер (thread {manager_thread}): {text[:100]}")
     else:
         trigger_id = enqueue_trigger(os.path.expanduser(cfg["jarvis_db"]),
-                                     int(cfg["default_chat_id"]), manager_thread, text)
+                                     int(cfg["default_chat_id"]), manager_thread, text,
+                                     role=ROLE_MANAGER)
         log(f"trigger#{trigger_id} → Менеджер (thread {manager_thread}): {reason_log} (ev#{ev_id})")
     return True
 
@@ -694,11 +711,12 @@ def process_once(cfg: dict) -> int:
                         targets = [(override if role == ROLE_EXECUTOR else th, text, role)
                                    for th, text, role in targets]
 
-                for thread_id, text, _role in targets:
+                for thread_id, text, role in targets:
                     if dry:
-                        log(f"[dry] trigger → thread {thread_id}: {text[:80]}")
+                        log(f"[dry] trigger → thread {thread_id} ({role}): {text[:80]}")
                     else:
-                        trigger_id = enqueue_trigger(db_path, chat_id, thread_id, text)
+                        trigger_id = enqueue_trigger(db_path, chat_id, thread_id, text,
+                                                     role=role)
                         log(f"trigger#{trigger_id} → thread {thread_id} (ev#{ev_id} {ev.get('action')} "
                             f"{ev.get('project_key')}/{ev.get('num')})")
                     delivered += 1
