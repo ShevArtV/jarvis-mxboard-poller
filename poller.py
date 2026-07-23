@@ -52,6 +52,13 @@ GET /tasks/{num} (событие журнала полей задачи не н�
 Override действует ТОЛЬКО на trigger исполнителю: временный топик заводится под работу
 по задаче, и загонять туда Менеджера значит уводить его из его рабочего топика.
 
+Флаг «не трогать». Часть задач оператор ведёт сам, без агентов. Поле задачи
+`poller_ignore` («Да» / «Нет», по умолчанию пусто) выключает поллер на карточке
+целиком: ни trigger исполнителю, ни trigger Менеджеру, ни алерт о непривязанном
+проекте. Игнор включается ТОЛЬКО явным «Да»: пустое, «Нет» и любое непонятное
+значение — работаем как обычно. Fail-open здесь принципиален — лишний trigger
+оператор увидит и погасит, а молча пропавший запуск не увидит никто.
+
 Если привязки нет ни в карте, ни после обновления — событие не теряется молча:
 поллер пишет trigger в топик Менеджера с ev_id/project_key/num/action, чтобы можно
 было заполнить описание и при необходимости переиграть событие вручную.
@@ -320,17 +327,79 @@ def resolve_project(cfg: dict, project_key: str) -> tuple[dict, str]:
     return (meta, "") if meta else ({}, "unmapped")
 
 
-# ── Task override: временный топик задачи ───────────────────────────────────────
+# ── Поля задачи: временный топик и флаг «не трогать» ────────────────────────────
 # Дефолт проекта плохо держит параллельные задачи: если в основном топике идёт
 # объёмная фича, срочный багфикс должен стартовать немедленно, а не ждать агента.
 # Поэтому у задачи есть необязательное поле `execution_thread` — временный топик,
 # который Менеджер создаёт вручную и вписывает в карточку.
 #
-# Читаем его из GET /tasks/{num}: событие журнала полей задачи не несёт, а
-# `taskDetail()` отдаёт `fields` целиком. Так поле остаётся ОБЫЧНЫМ полем типа
+# Второе поле, `poller_ignore`, выключает поллер на конкретной задаче: часть задач
+# оператор ведёт сам, без агентов, и будить по ним никого не надо.
+#
+# Читаем их из GET /tasks/{num}: событие журнала полей задачи не несёт, а
+# `taskDetail()` отдаёт `fields` целиком. Так поля остаются ОБЫЧНЫМИ полями типа
 # задачи (запись в БД) — правки пакета и релизного цикла не требуется.
 
 TASK_THREAD_FIELD = "execution_thread"
+TASK_IGNORE_FIELD = "poller_ignore"
+
+# Поле — select с вариантами «Да»/«Нет», но значение приходит строкой и может быть
+# проставлено руками через REST/MCP, поэтому принимаем и привычные синонимы.
+IGNORE_TRUE_VALUES = {"да", "yes", "y", "true", "1", "on"}
+
+# Поля задачи в пределах одного прохода: события одной карточки приходят пачкой
+# (comment + move), а флаг игнора и временный топик лежат в одном ответе. Без кэша
+# на карточку уходило бы по HTTP на каждое её событие.
+_task_fields_cache: dict[str, dict] = {}
+
+
+def task_fields(cfg: dict, event: dict) -> dict:
+    """
+    `fields` задачи из GET /tasks/{num}. Пустой словарь — задачи нет, полей нет или
+    REST недоступен.
+
+    Ошибку глотаем намеренно: оба поля-надстройки деградируют в «как будто не
+    заполнены», то есть в штатное поведение. Сетевой сбой не повод ни отменять
+    запуск задачи, ни, наоборот, замолчать по ней.
+    """
+    ref = str(event.get("num") or event.get("task_id") or "").strip()
+    if not ref:
+        return {}
+    if ref in _task_fields_cache:
+        return _task_fields_cache[ref]
+    try:
+        data = rest_get(cfg, "tasks/" + urllib.parse.quote(ref, safe="")) or {}
+    except Exception as exc:  # noqa: BLE001 — сеть/права: деградируем в поведение без полей
+        log(f"не удалось прочитать задачу {ref}: {exc} — работаю без полей задачи")
+        _task_fields_cache[ref] = {}
+        return {}
+    fields = data.get("fields")
+    fields = fields if isinstance(fields, dict) else {}
+    _task_fields_cache[ref] = fields
+    return fields
+
+
+def parse_ignore_flag(raw) -> bool:
+    """
+    Значение поля `poller_ignore` → игнорировать ли задачу.
+
+    True только на явном «Да» (и синонимах). Пусто, «Нет» и любое непонятное
+    значение — работаем как обычно: fail-open. Лишний trigger оператор увидит и
+    погасит, а проглоченный запуск не виден никому — тот же принцип, что у гейта
+    стадий без флагов колонок.
+    """
+    if raw is None or isinstance(raw, (list, dict)):
+        return False
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in IGNORE_TRUE_VALUES
+
+
+def task_ignored(cfg: dict, event: dict) -> tuple[bool, str]:
+    """(игнорировать?, исходное значение поля) — значение нужно в лог, чтобы было
+    видно, ЧЕМ задача выключена."""
+    raw = task_fields(cfg, event).get(TASK_IGNORE_FIELD)
+    return parse_ignore_flag(raw), ("" if raw is None else str(raw))
 
 
 def parse_execution_thread(raw) -> tuple[int, str]:
@@ -362,18 +431,7 @@ def task_override_thread(cfg: dict, event: dict) -> tuple[int, str, str]:
     Недоступный REST → 'empty': сетевой сбой не повод отменять запуск задачи,
     уходим в дефолт проекта (та же логика, что для протухшей карты проектов).
     """
-    ref = str(event.get("num") or event.get("task_id") or "").strip()
-    if not ref:
-        return 0, "empty", ""
-    try:
-        data = rest_get(cfg, "tasks/" + urllib.parse.quote(ref, safe="")) or {}
-    except Exception as exc:  # noqa: BLE001 — сеть/права: деградируем в дефолт проекта
-        log(f"не удалось прочитать задачу {ref} ({TASK_THREAD_FIELD}): {exc} — беру дефолт проекта")
-        return 0, "empty", ""
-    fields = data.get("fields")
-    if not isinstance(fields, dict):
-        return 0, "empty", ""
-    raw = fields.get(TASK_THREAD_FIELD)
+    raw = task_fields(cfg, event).get(TASK_THREAD_FIELD)
     thread, reason = parse_execution_thread(raw)
     return thread, reason, ("" if raw is None else str(raw))
 
@@ -664,6 +722,8 @@ def process_once(cfg: dict) -> int:
         events,
         int(cfg.get("comment_move_coalesce_seconds", DEFAULT_COMMENT_MOVE_COALESCE_SECONDS)),
     )
+    # Кэш полей живёт ровно один проход: карточку могли поправить между проходами.
+    _task_fields_cache.clear()
 
     for ev in events:
         ev_id = int(ev.get("id") or 0)
@@ -689,13 +749,27 @@ def process_once(cfg: dict) -> int:
                 interrupted = True
                 break
             if reason == "unmapped":
-                if alert_manager(cfg, ev, alerts):
+                # Флаг задачи гасит и алерт: по выключенной карточке поллеру нечего
+                # сказать никому, а «не могу найти проект» — тоже реакция на неё.
+                ignored, ignore_raw = task_ignored(cfg, ev)
+                if ignored:
+                    log(f"ev#{ev_id}: {TASK_IGNORE_FIELD}={ignore_raw} — задача ведётся "
+                        f"вручную, алерт о непривязанном проекте не нужен")
+                elif alert_manager(cfg, ev, alerts):
                     alerts += 1
             else:
                 targets = targets_for_event(cfg, ev, meta)
-                # Временный топик задачи спрашиваем ТОЛЬКО когда trigger реально будет и
-                # только ради исполнителя: Менеджеру override не адресован, а лишний
-                # HTTP на каждое проходное событие ленты не нужен.
+                # Поля задачи спрашиваем ТОЛЬКО когда trigger реально будет: на событие,
+                # которое и так никого не будит (create, начальная/финальная стадия,
+                # ход в одиночку), лишний HTTP не нужен.
+                if targets:
+                    ignored, ignore_raw = task_ignored(cfg, ev)
+                    if ignored:
+                        log(f"ev#{ev_id}: {TASK_IGNORE_FIELD}={ignore_raw} — задача ведётся "
+                            f"вручную, trigger не нужен")
+                        targets = []
+                # Временный топик — только ради исполнителя: Менеджеру override не
+                # адресован. Второго HTTP не будет, поля уже в кэше прохода.
                 if any(role == ROLE_EXECUTOR for _, _, role in targets):
                     override, ov_reason, ov_raw = task_override_thread(cfg, ev)
                     if ov_reason == "invalid":

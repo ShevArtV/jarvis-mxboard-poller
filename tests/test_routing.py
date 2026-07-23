@@ -89,6 +89,8 @@ def stub_rest(payload=None, raises=None):
             raise raises
         return payload
     poller.rest_get = _get
+    # Кэш полей живёт на проход поллера; в тестах каждый кейс — свой «проход».
+    poller._task_fields_cache.clear()
 
 
 stub_rest({"fields": {"execution_thread": "9411"}})
@@ -113,6 +115,56 @@ check("REST упал -> дефолт проекта", poller.task_override_threa
 stub_rest({"fields": {"execution_thread": "9411"}})
 check("нет num и task_id", poller.task_override_thread(CFG, ev(num="", task_id=0)),
       (0, "empty", ""))
+
+
+print("\nparse_ignore_flag (игнор ТОЛЬКО на явном «Да» — fail-open):")
+check("Да", poller.parse_ignore_flag("Да"), True)
+check("да с пробелами", poller.parse_ignore_flag("  да "), True)
+check("ДА в верхнем регистре", poller.parse_ignore_flag("ДА"), True)
+check("yes", poller.parse_ignore_flag("yes"), True)
+check("1", poller.parse_ignore_flag("1"), True)
+check("true", poller.parse_ignore_flag("true"), True)
+check("bool True из JSON", poller.parse_ignore_flag(True), True)
+check("Нет", poller.parse_ignore_flag("Нет"), False)
+check("нет в нижнем регистре", poller.parse_ignore_flag("нет"), False)
+check("0", poller.parse_ignore_flag("0"), False)
+check("None -> работаем", poller.parse_ignore_flag(None), False)
+check("пусто -> работаем", poller.parse_ignore_flag(""), False)
+check("пробелы -> работаем", poller.parse_ignore_flag("   "), False)
+check("мусор -> работаем (fail-open)", poller.parse_ignore_flag("ага, игнорь"), False)
+check("список -> работаем", poller.parse_ignore_flag(["Да"]), False)
+
+
+print("\ntask_ignored:")
+stub_rest({"fields": {"poller_ignore": "Да"}})
+check("флаг взведён", poller.task_ignored(CFG, ev()), (True, "Да"))
+
+stub_rest({"fields": {"poller_ignore": "Нет"}})
+check("флаг снят", poller.task_ignored(CFG, ev()), (False, "Нет"))
+
+stub_rest({"fields": {"execution_thread": "9411"}})
+check("поля ещё нет в типе задачи", poller.task_ignored(CFG, ev()), (False, ""))
+
+stub_rest(raises=RuntimeError("REST tasks error: 500"))
+check("REST упал -> не глушим", poller.task_ignored(CFG, ev()), (False, ""))
+
+
+print("\ntask_fields (кэш на проход: одна карточка — один HTTP):")
+CALLS = []
+
+
+def counting_rest(cfg, path, **params):
+    CALLS.append(path)
+    return {"fields": {"poller_ignore": "Нет", "execution_thread": "9411"}}
+
+
+poller.rest_get = counting_rest
+poller._task_fields_cache.clear()
+poller.task_ignored(CFG, ev())
+poller.task_override_thread(CFG, ev(id=2, action="comment"))
+check("флаг и override по одной задаче — один запрос", CALLS, ["tasks/2607-99"])
+poller.task_ignored(CFG, ev(num="2607-100", task_id=30))
+check("другая задача — свой запрос", len(CALLS), 2)
 
 
 print("\nparse_stage_flags (ключи стадий — из данных доски):")
@@ -270,6 +322,7 @@ real_enqueue_trigger = poller.enqueue_trigger
 
 
 LAST_ROLES = []  # роли последнего прогона: Jarvis по ним режет ask_user исполнителю
+TASK_CALLS = []  # пути GET /tasks/... последнего прогона: следим за лишними HTTP
 
 
 def run(events, fields_payload, projects_map, cfg_extra=None):
@@ -278,6 +331,8 @@ def run(events, fields_payload, projects_map, cfg_extra=None):
     roles.clear()
     cfg = {**CFG, "state_file": STATE, "dry_run": False}
     cfg.update(cfg_extra or {})
+
+    TASK_CALLS.clear()
 
     def fake_rest(c, path, **params):
         if path == "events":
@@ -288,6 +343,7 @@ def run(events, fields_payload, projects_map, cfg_extra=None):
         if path.endswith("/columns"):
             return COLUMNS
         if path.startswith("tasks/"):
+            TASK_CALLS.append(path)
             if isinstance(fields_payload, Exception):
                 raise fields_payload
             return {"fields": fields_payload}
@@ -341,6 +397,7 @@ check("проект не привязан -> алерт",
 check("create: ни trigger, ни запроса задачи",
       run([ev(id=15, action="create")], {"execution_thread": "12345"}, {"mxboard": 9411}),
       [])
+check("create: HTTP за полями задачи не делался", TASK_CALLS, [])
 
 check("override при comment тоже работает",
       run([ev(id=16, action="comment", task_stage="whatever")],
@@ -382,6 +439,51 @@ check("trigger Менеджеру помечен ролью manager", LAST_ROLES
 
 run([ev(id=52)], {"execution_thread": "тред"}, {"mxboard": 9411})
 check("алерт Менеджеру помечен ролью manager", LAST_ROLES, ["manager"])
+
+
+# Флаг задачи: часть задач оператор ведёт сам, поллер по ним молчит целиком.
+print("\nprocess_once (poller_ignore):")
+check("флаг взведён -> trigger исполнителю не уходит",
+      run([ev(id=60)], {"poller_ignore": "Да"}, {"mxboard": 9411}),
+      [])
+
+check("флаг взведён -> trigger Менеджеру тоже не уходит",
+      run([ev(id=61, actor_id=EXECUTOR)], {"poller_ignore": "Да"}, {"mxboard": 9411}),
+      [])
+
+check("флаг взведён -> алерт о непривязанном проекте гасится",
+      run([ev(id=62)], {"poller_ignore": "Да"}, {"other": 1}),
+      [])
+
+check("флаг взведён -> мусорный override не даёт алерта",
+      run([ev(id=63)], {"poller_ignore": "Да", "execution_thread": "тред"}, {"mxboard": 9411}),
+      [])
+
+check("«Нет» -> работаем как обычно",
+      run([ev(id=64)], {"poller_ignore": "Нет"}, {"mxboard": 9411}),
+      [(9411, "trigger")])
+
+check("пустое значение -> работаем как обычно",
+      run([ev(id=65)], {"poller_ignore": ""}, {"mxboard": 9411}),
+      [(9411, "trigger")])
+
+check("поля нет в типе -> работаем как обычно",
+      run([ev(id=66)], {"execution_thread": ""}, {"mxboard": 9411}),
+      [(9411, "trigger")])
+
+check("мусор в поле -> работаем как обычно (fail-open)",
+      run([ev(id=67)], {"poller_ignore": "может быть"}, {"mxboard": 9411}),
+      [(9411, "trigger")])
+
+check("REST задачи упал -> не глушим, идём в дефолт проекта",
+      run([ev(id=68)], RuntimeError("boom"), {"mxboard": 9411}),
+      [(9411, "trigger")])
+
+check("флаг снят: флаг и override одной задачи — один HTTP за проход",
+      (run([ev(id=69, action="comment", task_stage="whatever")],
+           {"poller_ignore": "Нет", "execution_thread": "12345"}, {"mxboard": 9411}),
+       list(TASK_CALLS)),
+      ([(12345, "trigger")], ["tasks/2607-99"]))
 
 poller.enqueue_trigger = real_enqueue_trigger
 
