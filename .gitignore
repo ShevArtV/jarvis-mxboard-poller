@@ -1,3 +1,5 @@
 config.toml
+jarvis-topic-mcp.json
 __pycache__/
 *.pyc
+.idea/
