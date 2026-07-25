@@ -188,7 +188,14 @@ def fetch_events(cfg: dict, since: int) -> dict:
 # карта протухла. Никакого [projects.*] и [rules] в конфиге больше нет.
 
 _project_meta: dict[str, dict] = {}
-_last_refresh: float = 0.0
+# None = карту не строили ни разу. Именно None, а НЕ 0.0: возраст считается от
+# time.monotonic(), а это время с загрузки машины, не epoch. С нулём «ни разу не
+# обновляли» и «обновили в момент загрузки» — одно и то же значение, и на свежей
+# машине предохранитель projects_refresh_min_interval глушил первое же построение
+# карты: событие в первые 60 секунд после boot уходило ложным алертом «нет
+# привязки проекта» вместо запуска исполнителя. Поймано CI 2026-07-25 (на машине
+# разработчика невидимо — uptime там всегда больше минуты).
+_last_refresh: float | None = None
 
 
 def parse_thread(description: str) -> int:
@@ -305,7 +312,7 @@ def resolve_project(cfg: dict, project_key: str) -> tuple[dict, str]:
     'unmapped' — привязки нет, 'rest_error' — /projects недоступен (НЕ вина проекта,
     поэтому Менеджера таким не будим).
     """
-    age = time.monotonic() - _last_refresh
+    age = float("inf") if _last_refresh is None else time.monotonic() - _last_refresh
     meta = _project_meta.get(project_key)
     # Карта свежая и ключ найден — ничего не делаем. TTL нужен для случая «топик или
     # флаг стадии у уже привязанного проекта ПОМЕНЯЛИ»: промаха не будет, и без

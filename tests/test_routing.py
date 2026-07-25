@@ -316,6 +316,63 @@ check("старый comment не задерживается",
       False)
 
 
+print("\nresolve_project (возраст карты не зависит от uptime машины):")
+
+
+def _resolve_with_uptime(uptime, project_key="mxboard", pre_refresh_at=None):
+    """resolve_project при заданном time.monotonic(). monotonic — время с ЗАГРУЗКИ,
+    поэтому «свежая машина» и «давно не обновляли» — разные вещи, и раньше код их
+    путал: на раннере с uptime 30 с карта не строилась вообще."""
+    calls = []
+
+    def fake_rest(c, path, **params):
+        calls.append(path)
+        if path == "projects":
+            return [{"id": 7, "key": "mxboard", "description": "/p/mxboard|9411"}]
+        if path.endswith("/columns"):
+            return [{"key": "inbox", "is_initial": 1}, {"key": "closed", "is_final": 1}]
+        raise AssertionError("неожиданный путь " + path)
+
+    real_rest, real_mono = poller.rest_get, poller.time.monotonic
+    try:
+        poller.rest_get = fake_rest
+        poller.time.monotonic = lambda: uptime
+        poller._project_meta.clear()
+        poller._last_refresh = None
+        if pre_refresh_at is not None:
+            # Сначала честно строим карту в момент pre_refresh_at (при _last_refresh
+            # is None возраст = inf, поэтому построение произойдёт), затем сдвигаем
+            # часы на uptime и обнуляем счётчик HTTP — интересны запросы ПОСЛЕ.
+            poller.time.monotonic = lambda: pre_refresh_at
+            poller.resolve_project(CFG_R, "mxboard")
+            poller.time.monotonic = lambda: uptime
+            calls.clear()
+        meta, reason = poller.resolve_project(CFG_R, project_key)
+        return meta.get("thread", 0), reason, calls
+    finally:
+        poller.rest_get, poller.time.monotonic = real_rest, real_mono
+
+
+CFG_R = {"projects_ttl": 300, "projects_refresh_min_interval": 60}
+
+# Главный кейс: сервис поднят systemd сразу после boot, событие пришло тут же.
+for uptime in (0.4, 30.0, 7248.0):
+    got = _resolve_with_uptime(uptime)
+    check(f"первый вызов строит карту при uptime {uptime} с", (got[0], got[1]), (9411, ""))
+
+# Предохранитель обязан остаться: незнакомый ключ вскоре после обновления не
+# должен порождать запрос — иначе любой мусорный key даёт HTTP на каждое событие.
+thread, reason, calls = _resolve_with_uptime(1010.0, "unknown", pre_refresh_at=1000.0)
+check("незнакомый ключ через 10 с -> unmapped без HTTP", (thread, reason, calls), (0, "unmapped", []))
+
+thread, reason, calls = _resolve_with_uptime(1100.0, "unknown", pre_refresh_at=1000.0)
+check("через 100 с карта перечитывается", (reason, "projects" in calls), ("unmapped", True))
+
+# TTL: найденный ключ в пределах projects_ttl не стоит ни одного запроса.
+thread, reason, calls = _resolve_with_uptime(1150.0, "mxboard", pre_refresh_at=1000.0)
+check("найденный ключ в пределах TTL -> без HTTP", (thread, reason, calls), (9411, "", []))
+
+
 print("\nprocess_once (приоритет override -> default -> alert):")
 STATE = "/tmp/poller-test-cursor"
 real_enqueue_trigger = poller.enqueue_trigger
@@ -354,7 +411,7 @@ def run(events, fields_payload, projects_map, cfg_extra=None):
         sent.append((thread, "alert" if "mxBoard poller:" in text else "trigger")) or
         roles.append(role) or 1)
     poller._project_meta.clear()
-    poller._last_refresh = 0.0
+    poller._last_refresh = None   # «ни разу не строили», а не «в момент boot»
     poller._alerted.clear()
     if os.path.exists(STATE):
         os.remove(STATE)
