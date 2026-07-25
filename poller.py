@@ -34,7 +34,7 @@ Poller НЕ создаёт Jarvis job: job-обёртка сама шлёт сл
 
 Привязка проекта к топику живёт В САМОМ mxBoard, не в конфиге: описание проекта
 (`description`) имеет вид `<путь к репозиторию>|<thread_id>`, например
-`/home/user/projects/myproject|9411`. Путь нужен исполнителю (по нему он
+`/home/user/projects/myproject|4242`. Путь нужен исполнителю (по нему он
 понимает, где лежит код), число после `|` — нам. Поллер лениво строит карту
 `project.key -> {thread, стадии}` из GET /projects (+ /columns) и обновляет её, когда
 встречает незнакомый ключ или когда карта протухла. Поэтому новый проект,
@@ -194,8 +194,8 @@ _last_refresh: float = 0.0
 def parse_thread(description: str) -> int:
     """
     Описание проекта = `<путь к репозиторию>|<thread_id>`, например
-    `/home/user/projects/myproject|9411`. Путь нужен исполнителю (без него
-    работать негде — knowledge-base/manager/task-workflow.md), номер топика — нам.
+    `/home/user/projects/myproject|4242`. Путь нужен исполнителю (без него
+    работать негде), номер топика — нам.
 
     Разделитель `|`, а не `:`: двоеточие уже встречается внутри значений
     (`git@github.com:ShevArtV/mxboard.git`), и парсинг стал бы неоднозначным.
@@ -681,7 +681,7 @@ def alert_manager(cfg: dict, event: dict, sent_this_pass: int, kind: str = "unma
             f"mxBoard poller: не могу найти проект «{project_key}» для задачи {num} "
             f"«{event.get('title') or ''}» (событие ev#{ev_id}, action={event.get('action')}). "
             f"Заполните описание проекта в mxBoard в формате «<путь к репозиторию>|<thread_id>», "
-            f"например /home/user/projects/myproject|9411 — путь нужен исполнителю, "
+            f"например /home/user/projects/myproject|4242 — путь нужен исполнителю, "
             f"число после «|» поллеру. Переиграть это событие: откатить курсор на {ev_id - 1}."
         )
     else:
