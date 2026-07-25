@@ -2,8 +2,8 @@
 """
 jarvis-mxboard-poller — локальный PULL-мост «mxBoard → Jarvis».
 
-Зачем именно pull. Сайт mxBoard живёт на внешнем хостинге, Jarvis — на этой машине
-за NAT. Прямой push (плагин MODX → Jarvis) потребовал бы выставить Jarvis наружу
+Зачем именно pull. Сайт mxBoard живёт на внешнем хостинге, Jarvis — на локальной
+машине за NAT. Прямой push (плагин MODX → Jarvis) потребовал бы выставить Jarvis наружу
 (тоннель + открытый триггер запуска агентов). Вместо этого поллер, запущенный рядом с
 Jarvis, сам ходит на ПУБЛИЧНЫЙ REST mxBoard, читает ленту журнала по курсору и пишет
 non-job trigger в локальную SQLite Jarvis — без всякой экспозиции Jarvis наружу.
@@ -163,7 +163,8 @@ def write_cursor(cfg: dict, cursor: int) -> None:
 
 def rest_get(cfg: dict, path: str, **params) -> dict:
     """GET к REST mxBoard. Возвращает data; бросает при HTTP/логической ошибке."""
-    # ?path= — фолбэк-маршрутизация rest.php (не зависит от PATH_INFO хостинга).
+    # ?path= — фолбэк-маршрутизация rest.php: не зависит от того, отдаёт ли сервер
+    # PATH_INFO, а это настройка, которой на shared-хостинге обычно не управляют.
     url = cfg["rest_url"] + "?" + urllib.parse.urlencode({"path": path, **params})
     req = urllib.request.Request(url, headers={
         "Authorization": "Bearer " + cfg["rest_token"],
