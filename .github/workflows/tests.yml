@@ -1,0 +1,65 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # tomllib — только с 3.11; зависимостей помимо stdlib нет,
+        # поэтому шага установки здесь тоже нет.
+        python-version: ['3.11', '3.12']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # Скрипт возвращает 1 при первом же расхождении (проверено сломанным
+      # ассертом) — иначе CI был бы зелёным всегда и не значил ничего.
+      - name: Routing tests
+        run: python tests/test_routing.py
+
+      # Конфиг из репозитория должен разбираться на любой поддерживаемой
+      # версии: он документация, по которой люди заполняют свой config.toml.
+      - name: Config template parses
+        run: |
+          python - <<'PY'
+          import tomllib
+
+          with open("config.toml.example", "rb") as fh:
+              cfg = tomllib.load(fh)
+          for key in ("rest_url", "rest_token", "jarvis_db", "state_file",
+                      "poll_interval", "default_chat_id", "manager_thread"):
+              assert key in cfg, f"в шаблоне нет {key}"
+          assert "example.org" in cfg["rest_url"], "в шаблон вернулся боевой endpoint"
+          assert cfg["default_chat_id"] == -1001234567890, "в шаблоне не плейсхолдер chat_id"
+          print("config.toml.example OK:", len(cfg), "ключей")
+          PY
+
+      # jarvis-topic-mcp.json.example — то, что человек копирует, чтобы
+      # подключить доску к агентам. Битый JSON здесь ломает установку молча.
+      - name: Jarvis MCP template is valid JSON
+        run: |
+          python - <<'PY'
+          import json
+
+          with open("jarvis-topic-mcp.json.example", encoding="utf-8") as fh:
+              data = json.load(fh)
+          servers = data["servers"]
+          assert len(servers) == 1, servers
+          roles = servers[0]["roles"]
+          assert set(roles) == {"manager", "agent"}, roles
+          assert roles["manager"] != roles["agent"], "у ролей должны быть РАЗНЫЕ токены"
+          print("jarvis-topic-mcp.json.example OK")
+          PY

@@ -1,5 +1,7 @@
 # jarvis-mxboard-poller
 
+[![tests](https://github.com/ShevArtV/jarvis-mxboard-poller/actions/workflows/tests.yml/badge.svg)](https://github.com/ShevArtV/jarvis-mxboard-poller/actions/workflows/tests.yml)
+
 Локальный PULL-мост **mxBoard → Jarvis**: дёргает агента-исполнителя/менеджера в
 Telegram-топике по событиям доски, БЕЗ выставления Jarvis наружу.
 
@@ -256,6 +258,15 @@ cp config.toml.example config.toml
 ```
 
 Зависимостей нет — только stdlib Python ≥ 3.11 (`tomllib`, `sqlite3`, `urllib`).
+
+Проверки (`.github/workflows/tests.yml`, Python 3.11 и 3.12): тесты маршрутизации
+плюс разбор обоих шаблонов из репозитория. Шаблоны проверяются не для красоты —
+по ним люди заполняют свои конфиги, и битый JSON или вернувшийся в пример боевой
+endpoint ломают установку молча.
+
+```bash
+python tests/test_routing.py   # возвращает 1 при первом расхождении
+```
 
 ## MCP доски для агентов Jarvis (`jarvis-topic-mcp.json`)
 
