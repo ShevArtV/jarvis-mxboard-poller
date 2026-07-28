@@ -39,7 +39,8 @@ Poller НЕ создаёт Jarvis job: job-обёртка сама шлёт сл
 `project.key -> {thread, стадии}` из GET /projects (+ /columns) и обновляет её, когда
 встречает незнакомый ключ или когда карта протухла. Поэтому новый проект,
 исправленное описание и перенос флага стадии подхватываются БЕЗ рестарта службы.
-Trigger Менеджеру уходит в `manager_thread`, trigger исполнителю — в топик проекта.
+	Trigger Тимлиду уходит в `teamlead_thread` (fallback: `manager_thread`),
+	trigger исполнителю — в топик проекта.
 
 Временный топик задачи. Один постоянный топик на проект плохо держит параллельную
 работу: пока в нём идёт объёмная фича, срочный багфикс ждать не должен. Поэтому у
@@ -60,7 +61,7 @@ Override действует ТОЛЬКО на trigger исполнителю: в
 оператор увидит и погасит, а молча пропавший запуск не увидит никто.
 
 Если привязки нет ни в карте, ни после обновления — событие не теряется молча:
-поллер пишет trigger в топик Менеджера с ev_id/project_key/num/action, чтобы можно
+	поллер пишет trigger в топик Тимлида с ev_id/project_key/num/action, чтобы можно
 было заполнить описание и при необходимости переиграть событие вручную.
 
 Идемпотентность: курсор (id последнего обработанного события журнала) хранится в
@@ -537,13 +538,13 @@ def targets_for_event(cfg: dict, event: dict, meta: dict) -> list[tuple[int, str
     text = compose_text(cfg, role, event, meta)
 
     if role == ROLE_MANAGER:
-        # Менеджер всегда в своём топике: ни дефолт проекта, ни временный топик задачи
-        # ему не подходят — он ведёт все проекты сразу.
-        manager_thread = int(cfg.get("manager_thread", 0) or 0)
-        if not manager_thread:
-            log(f"ev#{event.get('id')}: некуда будить Менеджера (manager_thread не задан)")
+        # Тимлид всегда в своём топике: ни дефолт проекта, ни временный топик задачи
+        # ему не подходят — он ведёт инженерный workflow по всем проектам.
+        thread = service_manager_thread(cfg)
+        if not thread:
+            log(f"ev#{event.get('id')}: некуда будить Тимлида (teamlead_thread/manager_thread не задан)")
             return []
-        return [(manager_thread, text, role)]
+        return [(thread, text, role)]
 
     return [(int(meta.get("thread") or 0), text, role)]
 
@@ -648,9 +649,18 @@ def enqueue_trigger(db_path: str, chat_id: int, thread_id: int, text: str,
 _alerted: dict[str, float] = {}
 
 
+def service_manager_thread(cfg: dict) -> int:
+    """Thread for manager-side engineering events.
+
+    `teamlead_thread` is the new target. `manager_thread` remains a compatible
+    fallback while existing installs migrate from Manager to Secretary+Teamlead.
+    """
+    return int(cfg.get("teamlead_thread") or cfg.get("manager_thread", 0) or 0)
+
+
 def alert_manager(cfg: dict, event: dict, sent_this_pass: int, kind: str = "unmapped") -> bool:
     """
-    Разбудить Менеджера: маршрут не построен. True — trigger создан (или сымитирован).
+    Разбудить Тимлида: маршрут не построен. True — trigger создан (или сымитирован).
     Гасится на alert_cooldown и потолком на один проход.
 
     kind='unmapped' — у проекта нет привязки; ключ гашения — project_key, потому что
@@ -679,9 +689,12 @@ def alert_manager(cfg: dict, event: dict, sent_this_pass: int, kind: str = "unma
         log(f"ev#{ev_id}: {reason_log} — SKIPPED (потолок алертов за проход)")
         return False
 
-    manager_thread = int(cfg.get("manager_thread", 0) or 0)
-    if not manager_thread:
-        log(f"ev#{ev_id}: {reason_log} — SKIPPED (manager_thread не задан, эскалация отключена)")
+    thread = service_manager_thread(cfg)
+    if not thread:
+        log(
+            f"ev#{ev_id}: {reason_log} — SKIPPED "
+            "(teamlead_thread/manager_thread не задан, эскалация отключена)"
+        )
         return False
 
     if kind == "unmapped":
@@ -704,12 +717,12 @@ def alert_manager(cfg: dict, event: dict, sent_this_pass: int, kind: str = "unma
 
     _alerted[key] = now
     if cfg.get("dry_run", False):
-        log(f"[dry] АЛЕРТ → Менеджер (thread {manager_thread}): {text[:100]}")
+        log(f"[dry] АЛЕРТ → Тимлид (thread {thread}): {text[:100]}")
     else:
         trigger_id = enqueue_trigger(os.path.expanduser(cfg["jarvis_db"]),
-                                     int(cfg["default_chat_id"]), manager_thread, text,
+                                     int(cfg["default_chat_id"]), thread, text,
                                      role=ROLE_MANAGER)
-        log(f"trigger#{trigger_id} → Менеджер (thread {manager_thread}): {reason_log} (ev#{ev_id})")
+        log(f"trigger#{trigger_id} → Тимлид (thread {thread}): {reason_log} (ev#{ev_id})")
     return True
 
 
@@ -824,7 +837,8 @@ def main() -> None:
     once = "--once" in sys.argv or bool(cfg.get("once", False))
 
     log(f"старт: config={cfg['_path']} interval={interval}s dry_run={cfg.get('dry_run', False)} "
-        f"cursor={read_cursor(cfg)} manager_thread={cfg.get('manager_thread', 0)}")
+        f"cursor={read_cursor(cfg)} teamlead_thread={cfg.get('teamlead_thread', 0)} "
+        f"manager_thread={cfg.get('manager_thread', 0)}")
 
     # Прогрев карты: не обязателен (первое событие всё равно её наполнит), но сразу
     # показывает в логе, какие проекты привязаны — это экономит время при разборе.

@@ -33,6 +33,7 @@ CFG = {
     "jarvis_db": "/nonexistent/must-not-be-touched.db",
     "default_chat_id": -1,
     "manager_thread": 42,
+    "teamlead_thread": 77,
     "dry_run": True,
     "alert_cooldown": 3600,
     "max_alerts_per_pass": 3,
@@ -251,21 +252,21 @@ check("неизвестное действие не будит", targets(action=
 check("move Менеджера -> исполнитель в топик проекта",
       targets(action="move", actor_id=MANAGER), [(9411, poller.compose_text(
           CFG, "executor", ev(action="move", actor_id=MANAGER), META), "executor")])
-check("move исполнителя -> Менеджер в manager_thread",
+check("move исполнителя -> Тимлид в teamlead_thread",
       [(t, r) for t, _, r in targets(action="move", actor_id=EXECUTOR)],
-      [(42, "manager")])
+      [(77, "manager")])
 check("comment Менеджера -> исполнитель в топик проекта",
       [(t, r) for t, _, r in targets(action="comment", task_stage="whatever", actor_id=MANAGER)],
       [(9411, "executor")])
-check("comment исполнителя -> Менеджер в manager_thread",
+check("comment исполнителя -> Тимлид в teamlead_thread",
       [(t, r) for t, _, r in targets(action="comment", task_stage="whatever", actor_id=EXECUTOR)],
-      [(42, "manager")])
+      [(77, "manager")])
 
 # AC 8: имена промежуточных стадий не участвуют в routing.
 for stage in ("to_start", "plan", "confirm", "review", "in_progress", "cancel", "выдуманная"):
     check(f"промежуточная «{stage}» будит второго участника",
           [(t, r) for t, _, r in targets(action="move", to=stage, actor_id=EXECUTOR)],
-          [(42, "manager")])
+          [(77, "manager")])
 
 # Вырожденные конфигурации участников.
 check("задача сама на себя не будит",
@@ -273,8 +274,15 @@ check("задача сама на себя не будит",
 check("без исполнителя не будит", targets(assignee_id=0), [])
 check("сторонний actor будит исполнителя",
       [(t, r) for t, _, r in targets(actor_id=OUTSIDER)], [(9411, "executor")])
-check("manager_thread=0 -> Менеджера будить некуда",
-      poller.targets_for_event({**CFG, "manager_thread": 0}, ev(actor_id=EXECUTOR), META), [])
+check("teamlead_thread=0 + manager_thread fallback -> будим старый manager_thread",
+      [(t, r) for t, _, r in poller.targets_for_event(
+          {**CFG, "teamlead_thread": 0}, ev(actor_id=EXECUTOR), META)],
+      [(42, "manager")])
+check("teamlead_thread=0 и manager_thread=0 -> Тимлида будить некуда",
+      poller.targets_for_event(
+          {**CFG, "teamlead_thread": 0, "manager_thread": 0},
+          ev(actor_id=EXECUTOR), META,
+      ), [])
 
 # Гейт стадий выключен (доска и конфиг молчат) — будим всё, включая стартовую.
 check("без известных стадий гейта нет",
@@ -429,7 +437,7 @@ check("валидный override -> временный топик",
 
 check("мусорный override -> алерт, задача НЕ запущена",
       run([ev(id=12)], {"execution_thread": "тред"}, {"mxboard": 9411}),
-      [(42, "alert")])
+      [(77, "alert")])
 
 check("comment+move одним актором -> только move-trigger",
       run([
@@ -449,7 +457,7 @@ check("REST задачи упал -> дефолт проекта, не алер�
 
 check("проект не привязан -> алерт",
       run([ev(id=14)], {"execution_thread": "12345"}, {"other": 1}),
-      [(42, "alert")])
+      [(77, "alert")])
 
 check("create: ни trigger, ни запроса задачи",
       run([ev(id=15, action="create")], {"execution_thread": "12345"}, {"mxboard": 9411}),
@@ -463,17 +471,17 @@ check("override при comment тоже работает",
 
 # AC 7: временный топик заводится под РАБОТУ по задаче. Менеджер ведёт все проекты
 # сразу — увести его из своего топика значит потерять его же контекст.
-check("manager-trigger идёт в manager_thread ВОПРЕКИ валидному override",
+check("manager-trigger идёт в teamlead_thread ВОПРЕКИ валидному override",
       run([ev(id=40, actor_id=EXECUTOR)], {"execution_thread": "12345"}, {"mxboard": 9411}),
-      [(42, "trigger")])
+      [(77, "trigger")])
 
 check("manager-trigger не трогает мусорный override (алерта нет, trigger есть)",
       run([ev(id=41, actor_id=EXECUTOR)], {"execution_thread": "тред"}, {"mxboard": 9411}),
-      [(42, "trigger")])
+      [(77, "trigger")])
 
 check("кулдаун: два кривых события одной задачи -> один алерт",
       run([ev(id=17), ev(id=18)], {"execution_thread": "плохо"}, {"mxboard": 9411}),
-      [(42, "alert")])
+      [(77, "alert")])
 
 check("потолок алертов за проход",
       len(run([ev(id=20 + i, num=f"2607-{i}") for i in range(5)],
@@ -481,9 +489,9 @@ check("потолок алертов за проход",
               {"max_alerts_per_pass": 2})),
       2)
 
-check("manager_thread=0 -> ни алерта, ни trigger",
+check("teamlead_thread=0 и manager_thread=0 -> ни алерта, ни trigger",
       run([ev(id=30)], {"execution_thread": "плохо"}, {"mxboard": 9411},
-          {"manager_thread": 0}),
+          {"teamlead_thread": 0, "manager_thread": 0}),
       [])
 
 # Роль едет в agent_triggers.role: по ней Jarvis отключает ask_user исполнителю,

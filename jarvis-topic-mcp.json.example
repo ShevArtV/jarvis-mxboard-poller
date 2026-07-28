@@ -5,10 +5,11 @@
     "(файл в .gitignore: он содержит секреты) и пропишите путь в .env Jarvis:",
     "  JARVIS_TOPIC_MCP_CONFIG=~/projects/jarvis-mxboard-poller/jarvis-topic-mcp.json",
     "",
-    "Личность выбирает Jarvis по роли топика, а не по движку: топик Менеджера",
-    "(JARVIS_MANAGER_CHAT_ID + JARVIS_MANAGER_THREAD_ID в .env Jarvis) получает",
-    "manager-токен, все проектные топики — agent-токен. Перепутать нельзя:",
-    "иначе ход исполнителя запишется в журнал доски от лица Менеджера.",
+    "Личность выбирает Jarvis по роли топика, а не по движку: служебные топики",
+    "Секретаря и Тимлида получают manager-level токен, все проектные топики —",
+    "agent-токен. Старый ключ manager оставлен как совместимый fallback.",
+    "Перепутать нельзя: иначе ход исполнителя запишется в журнал доски от лица",
+    "manager-level пользователя.",
     "",
     "url — REST-MCP доски (не тот же путь, что rest_url в config.toml этого",
     "поллера: там /rest.php для /events, здесь MCP-эндпоинт).",
@@ -26,6 +27,12 @@
       "url": "https://example.org/assets/components/mxboard/rest-mcp.php",
       "roles": {
         "manager": {
+          "headers": {"Authorization": "Bearer ЗАМЕНИТЕ_НА_ТОКЕН_МЕНЕДЖЕРА"}
+        },
+        "secretary": {
+          "headers": {"Authorization": "Bearer ЗАМЕНИТЕ_НА_ТОКЕН_МЕНЕДЖЕРА"}
+        },
+        "teamlead": {
           "headers": {"Authorization": "Bearer ЗАМЕНИТЕ_НА_ТОКЕН_МЕНЕДЖЕРА"}
         },
         "agent": {
