@@ -30,6 +30,12 @@ jobs:
       - name: Routing tests
         run: python tests/test_routing.py
 
+      # Мост QueueWarden — свой набор проверок: отчёт ровно один раз, переживание
+      # рестарта и запрет писать по чужому рану. Всё на подменённом HTTP и временных
+      # базах, до боевых дотянуться нечем.
+      - name: QueueWarden bridge tests
+        run: python tests/test_queuewarden_runner.py
+
       # Конфиг из репозитория должен разбираться на любой поддерживаемой
       # версии: он документация, по которой люди заполняют свой config.toml.
       - name: Config template parses
@@ -44,6 +50,13 @@ jobs:
               assert key in cfg, f"в шаблоне нет {key}"
           assert "example.org" in cfg["rest_url"], "в шаблон вернулся боевой endpoint"
           assert cfg["default_chat_id"] == -1001234567890, "в шаблоне не плейсхолдер chat_id"
+          # Секция моста — тоже документация: без base_url/token человек не поймёт,
+          # чем заполнять, а с боевым адресом в шаблоне утечёт адрес установки.
+          bridge = cfg["queuewarden"]
+          for key in ("base_url", "token", "runner_name", "state_db", "max_active"):
+              assert key in bridge, f"в секции [queuewarden] нет {key}"
+          assert "127.0.0.1" in bridge["base_url"], "в шаблон вернулся боевой control plane"
+          assert bridge["token"].startswith("ЗАМЕНИТЕ"), "в шаблоне не плейсхолдер токена"
           print("config.toml.example OK:", len(cfg), "ключей")
           PY
 

@@ -3,3 +3,5 @@ jarvis-topic-mcp.json
 __pycache__/
 *.pyc
 .idea/
+queuewarden_bridge.db
+queuewarden_bridge.db-*
