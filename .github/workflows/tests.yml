@@ -72,7 +72,14 @@ jobs:
           servers = data["servers"]
           assert len(servers) == 1, servers
           roles = servers[0]["roles"]
-          assert set(roles) == {"manager", "agent"}, roles
-          assert roles["manager"] != roles["agent"], "у ролей должны быть РАЗНЫЕ токены"
+          # Набор ролей растёт (Менеджер разошёлся на Секретаря и Тимлида), поэтому
+          # проверяем не точное равенство, а контракт: обязательные роли на месте,
+          # лишних нет, и manager-level токен отличается от исполнительского.
+          known = {"manager", "secretary", "teamlead", "agent"}
+          required = {"manager", "agent"}
+          assert required <= set(roles), roles
+          assert set(roles) <= known, set(roles) - known
+          for role in known & set(roles) - {"agent"}:
+              assert roles[role] != roles["agent"], f"{role} и agent должны иметь РАЗНЫЕ токены"
           print("jarvis-topic-mcp.json.example OK")
           PY
