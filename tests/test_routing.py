@@ -718,6 +718,12 @@ check("одиночная карточка -> только по разрешен
           CFG, poller.ROLE_MANAGER, ev(id=321, to="review", queue=0), META),
       True)
 
+print("\nподсказка о чтении карточки:")
+check("побудка учит добирать непрочитанное срезом",
+      "comments=since:" in poller.compose_text(
+          CFG, poller.ROLE_MANAGER, ev(id=322, to="review", queue=0), META),
+      True)
+
 print("\nзакрытие карточки закрывает сеансы участников:")
 check("переход в финальную стадию опознан",
       poller.is_task_closed(ev(id=330, to="closed"), META), True)
