@@ -292,6 +292,76 @@ check("comment без стадии будит (старый пакет)",
       len(targets(action="comment", to="", task_stage="")), 1)
 
 
+print("\nадресация комментария по @упоминанию:")
+check("логины из текста", poller.mentioned_logins("привет @ai-agent и @Boss, вот"),
+      {"ai-agent", "boss"})
+check("хвостовая пунктуация в логин не втягивается",
+      poller.mentioned_logins("@ai-agent, @boss."), {"ai-agent", "boss"})
+check("без собаки упоминаний нет", poller.mentioned_logins("ai-agent boss"), set())
+check("пустой note", poller.mentioned_logins(None), set())
+
+
+def cmt(**kw):
+    # Логины участников приезжают из mxBoard вместе с событием (BoardQuery::events,
+    # пакет 3.2.0+). Без них поллер обязан работать по базовому правилу — это ниже.
+    kw.setdefault("action", "comment")
+    kw.setdefault("to", "")
+    kw.setdefault("task_stage", "whatever")
+    kw.setdefault("author", "boss")
+    kw.setdefault("assignee", "ai-agent")
+    return poller.targets_for_event(CFG, ev(**kw), META)
+
+
+check("@исполнитель от Менеджера -> только исполнитель",
+      [(t, r) for t, _, r in cmt(actor_id=MANAGER, note="@ai-agent посмотри ещё раз")],
+      [(9411, "executor")])
+check("@постановщик от исполнителя -> только Тимлид",
+      [(t, r) for t, _, r in cmt(actor_id=EXECUTOR, note="@boss нужен ответ")],
+      [(77, "manager")])
+check("@оба -> два адресата",
+      [(t, r) for t, _, r in cmt(actor_id=OUTSIDER, note="@ai-agent @boss смотрите")],
+      [(9411, "executor"), (77, "manager")])
+check("регистр логина не важен",
+      [(t, r) for t, _, r in cmt(actor_id=MANAGER, note="@AI-Agent го")],
+      [(9411, "executor")])
+check("комментарий без упоминания не будит никого",
+      cmt(actor_id=MANAGER, note="просто мысль вслух"), [])
+check("упоминание самого себя не будит",
+      cmt(actor_id=EXECUTOR, note="@ai-agent напоминание себе"), [])
+check("незнакомый логин -> базовое правило (fail-open)",
+      [(t, r) for t, _, r in cmt(actor_id=MANAGER, note="@someone-else глянь")],
+      [(9411, "executor")])
+check("событие без логинов участников -> базовое правило (старый mxBoard)",
+      [(t, r) for t, _, r in poller.targets_for_event(
+          CFG, ev(action="comment", to="", task_stage="whatever", actor_id=MANAGER,
+                  note="без упоминания"), META)],
+      [(9411, "executor")])
+check("ignore_mentions переигрывает по базовому правилу",
+      [(t, r) for t, _, r in poller.targets_for_event(
+          CFG, ev(action="comment", to="", task_stage="whatever", actor_id=MANAGER,
+                  author="boss", assignee="ai-agent", note="без упоминания"),
+          META, ignore_mentions=True)],
+      [(9411, "executor")])
+check("move с упоминанием адресуется по базовому правилу, а не по @",
+      [(t, r) for t, _, r in poller.targets_for_event(
+          CFG, ev(action="move", to="review", actor_id=EXECUTOR,
+                  author="boss", assignee="ai-agent", note="@ai-agent"), META)],
+      [(77, "manager")])
+
+# Метка для watchdog'а ставится ТОЛЬКО на «никто не упомянут»: при упоминании самого
+# себя автор сознательно не звал никого, переигрывать такое через полчаса незачем.
+_silent = ev(action="comment", to="", task_stage="whatever", actor_id=MANAGER,
+             author="boss", assignee="ai-agent", note="просто мысль")
+poller.targets_for_event(CFG, _silent, META)
+check("комментарий без упоминания помечен для watchdog",
+      _silent.get("_mention_pending"), True)
+_self = ev(action="comment", to="", task_stage="whatever", actor_id=EXECUTOR,
+           author="boss", assignee="ai-agent", note="@ai-agent себе")
+poller.targets_for_event(CFG, _self, META)
+check("упоминание самого себя для watchdog не помечается",
+      _self.get("_mention_pending"), False)
+
+
 print("\ncoalesce/debounce (comment+move не даёт повторный trigger):")
 check("comment перед move той же задачи/актора схлопывается",
       poller.coalesced_comment_ids([
@@ -423,6 +493,8 @@ def run(events, fields_payload, projects_map, cfg_extra=None):
     poller._alerted.clear()
     if os.path.exists(STATE):
         os.remove(STATE)
+    if not (cfg_extra or {}).get("_keep_pending") and os.path.exists(poller.pending_path(cfg)):
+        os.remove(poller.pending_path(cfg))
     poller.process_once(cfg)
     return sent
 
@@ -549,6 +621,46 @@ check("флаг снят: флаг и override одной задачи — од�
            {"poller_ignore": "Нет", "execution_thread": "12345"}, {"mxboard": 9411}),
        list(TASK_CALLS)),
       ([(12345, "trigger")], ["tasks/2607-99"]))
+
+print("\nwatchdog по комментарию без @упоминания:")
+PCFG = {**CFG, "state_file": STATE}
+SILENT = ev(id=200, action="comment", to="", task_stage="whatever", actor_id=MANAGER,
+            author="boss", assignee="ai-agent", note="просто мысль")
+
+
+def with_pending(age, events=(), cfg_extra=None):
+    poller.write_pending(PCFG, [{"event": SILENT, "task": poller.event_task_key(SILENT),
+                                 "at": time.time() - age}])
+    sent = run(list(events), {"poller_ignore": "", "execution_thread": ""},
+               {"mxboard": 9411}, {**(cfg_extra or {}), "_keep_pending": True})
+    return sent, len(poller.read_pending(PCFG))
+
+
+check("свежий отложенный комментарий не будит и остаётся в очереди",
+      with_pending(60), ([], 1))
+check("протухший отложенный комментарий будит по базовому правилу и снимается",
+      with_pending(3600), ([(9411, "trigger")], 0))
+check("ход по задаче снимает отложенный комментарий",
+      with_pending(3600, [ev(id=201, action="move", to="review", actor_id=EXECUTOR)]),
+      ([(77, "trigger")], 0))
+check("comment_watchdog_seconds=0 выключает watchdog",
+      with_pending(3600, cfg_extra={"comment_watchdog_seconds": 0}), ([], 1))
+
+check("e2e: comment без упоминания не создаёт trigger, но попадает в очередь",
+      (run([ev(id=210, action="comment", to="", task_stage="whatever", actor_id=MANAGER,
+                author="boss", assignee="ai-agent", note="мысль вслух")],
+           {"poller_ignore": "", "execution_thread": ""}, {"mxboard": 9411}),
+       len(poller.read_pending(PCFG))),
+      ([], 1))
+check("e2e: comment с @исполнителем создаёт trigger и очередь не растит",
+      (run([ev(id=211, action="comment", to="", task_stage="whatever", actor_id=MANAGER,
+                author="boss", assignee="ai-agent", note="@ai-agent продолжай")],
+           {"poller_ignore": "", "execution_thread": ""}, {"mxboard": 9411}),
+       len(poller.read_pending(PCFG))),
+      ([(9411, "trigger")], 0))
+
+if os.path.exists(poller.pending_path(PCFG)):
+    os.remove(poller.pending_path(PCFG))
 
 poller.enqueue_trigger = real_enqueue_trigger
 

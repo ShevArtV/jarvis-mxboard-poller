@@ -90,7 +90,14 @@ EXECUTOR_REPORT_INSTRUCTION = (
 
 DEFAULT_COMMENT_DEBOUNCE_SECONDS = 20
 DEFAULT_COMMENT_MOVE_COALESCE_SECONDS = 120
+# Комментарий без упоминания никого не будит (см. targets_for_event). Чтобы задача
+# не зависла молча, такой комментарий кладётся в pending и через это окно всё-таки
+# доставляется по общему правилу «будим второго участника». 0 — watchdog выключен.
+DEFAULT_COMMENT_WATCHDOG_SECONDS = 1800
 START_ACK_RE = re.compile(r"^начал[а]? выполнение[.!]?$", re.IGNORECASE)
+# Логин MODX: буквы, цифры и `._-`. Собаку перед ним требуем, точку после — нет
+# (`@ai-agent,` и `@ai-agent.` — то же упоминание, хвост в логин не втягиваем).
+MENTION_RE = re.compile(r"@([A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?)")
 
 
 def config_candidates() -> list:
@@ -159,6 +166,29 @@ def write_cursor(cfg: dict, cursor: int) -> None:
     tmp = p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(str(int(cursor)))
+    os.replace(tmp, p)
+
+
+def pending_path(cfg: dict) -> str:
+    """Отложенные комментарии без упоминания — рядом с курсором, тем же state_file."""
+    return state_path(cfg) + ".pending.json"
+
+
+def read_pending(cfg: dict) -> list[dict]:
+    try:
+        with open(pending_path(cfg), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (FileNotFoundError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def write_pending(cfg: dict, items: list[dict]) -> None:
+    p = pending_path(cfg)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(items, fh, ensure_ascii=False)
     os.replace(tmp, p)
 
 
@@ -455,9 +485,12 @@ TEXT_DEFAULTS = {
     "move_manager": ("Исполнитель перевёл задачу {tag} «{title}» в стадию «{to}». Проверь результат "
                      "в карточке mxBoard и подготовь отчёт оператору."),
     "comment_executor": ("Новый комментарий к задаче {tag} «{title}» от {actor}: {preview} "
-                         "Ты исполнитель — учти в работе и ответь комментарием в mxBoard."),
+                         "Ты исполнитель — учти в работе и ответь комментарием в mxBoard, "
+                         "упомянув адресата по логину («@{actor}»): комментарий без "
+                         "упоминания никого не будит."),
     "comment_manager": ("Исполнитель прокомментировал задачу {tag} «{title}» ({actor}): {preview} "
-                        "Ответь в карточке mxBoard или сделай следующий ход."),
+                        "Ответь в карточке mxBoard (упомяни адресата по логину, «@{actor}» — "
+                        "комментарий без упоминания никого не будит) или сделай следующий ход."),
 }
 
 
@@ -491,14 +524,60 @@ def compose_text(cfg: dict, role: str, event: dict, meta: dict | None = None) ->
     return text
 
 
-def targets_for_event(cfg: dict, event: dict, meta: dict) -> list[tuple[int, str, str]]:
+def mentioned_logins(note: str | None) -> set[str]:
+    """Логины из `@упоминаний` комментария, в нижнем регистре."""
+    return {m.lower() for m in MENTION_RE.findall(note or "")}
+
+
+def comment_roles_by_mention(event: dict) -> tuple[list[str] | None, str]:
+    """
+    Роли-адресаты комментария по `@логин`. Возвращает (роли, причина-для-лога).
+
+    `None` вместо списка — «правило неприменимо, решай как раньше»: событие без
+    логинов участников (пакет mxBoard старее 3.2.0) или упомянут кто-то, кого в
+    карточке нет. Fail-open здесь принципиален: молча оглохнуть на всех проектах
+    хуже, чем разбудить лишний раз.
+    """
+    assignee_login = str(event.get("assignee") or "").strip().lower()
+    author_login = str(event.get("author") or "").strip().lower()
+    if not assignee_login and not author_login:
+        return None, "в событии нет логинов участников (старый mxBoard)"
+
+    mentions = mentioned_logins(event.get("note"))
+    if not mentions:
+        return [], "комментарий без @упоминания"
+
+    actor = int(event.get("actor_id") or 0)
+    roles: list[str] = []
+    # Себя не будим: автор упоминания и так в курсе, а его собственный ход
+    # комментарием и закончился.
+    if assignee_login in mentions and actor != int(event.get("assignee_id") or 0):
+        roles.append(ROLE_EXECUTOR)
+    if author_login in mentions and actor != int(event.get("author_id") or 0):
+        roles.append(ROLE_MANAGER)
+    if roles:
+        return roles, "адресовано по @упоминанию: " + ", ".join(roles)
+    if (assignee_login in mentions) or (author_login in mentions):
+        # Упомянут ровно тот, кто и писал комментарий.
+        return [], "упомянут сам автор комментария"
+    return None, f"упомянуты не участники карточки ({', '.join(sorted(mentions))})"
+
+
+def targets_for_event(cfg: dict, event: dict, meta: dict,
+                      ignore_mentions: bool = False) -> list[tuple[int, str, str]]:
     """
     Список (thread_id, text, role) для события. Пусто — будить некого.
 
-    Правило одно на оба события (`move` и `comment`): кто сделал ход, тот ход и
-    закончил — будим ВТОРОГО участника задачи. Названия промежуточных стадий в
-    решении не участвуют вообще; молчат только начальная и финальная стадии, чьи
+    Базовое правило одно на оба события (`move` и `comment`): кто сделал ход, тот
+    ход и закончил — будим ВТОРОГО участника задачи. Названия промежуточных стадий
+    в решении не участвуют вообще; молчат только начальная и финальная стадии, чьи
     ключи приходят из данных доски (meta), а не из кода.
+
+    Для `comment` поверх этого действует адресация по `@логин` (решение оператора
+    05.09.2026): будить должна смена стадии, а комментарий — только того, кого в
+    нём назвали. Комментарий без упоминания не будит никого; чтобы задача не зависла
+    молча, вызывающий кладёт его в pending-watchdog и позже переигрывает это же
+    событие с `ignore_mentions=True` — то есть по базовому правилу.
     """
     action = event.get("action")
     # `create` никого не будит: карточка падает в начальную стадию, где постановка ещё
@@ -525,28 +604,44 @@ def targets_for_event(cfg: dict, event: dict, meta: dict) -> list[tuple[int, str
         # Задача сама на себя: второго участника не существует, handoff'а нет.
         return []
 
-    if actor == assignee:
-        role = ROLE_MANAGER
-    else:
-        if actor != author:
-            # Оператор или третий участник доски. Сторонний ход — это почти всегда
-            # вводная в работу, а не приёмка, поэтому адресат — исполнитель.
-            log(f"ev#{event.get('id')}: actor={actor} не автор и не исполнитель задачи "
-                f"{event.get('num')} — будим исполнителя")
-        role = ROLE_EXECUTOR
+    roles: list[str] | None = None
+    if action == "comment" and not ignore_mentions:
+        roles, reason = comment_roles_by_mention(event)
+        if roles is not None:
+            log(f"ev#{event.get('id')}: {reason}")
+            if not roles:
+                # Отметка для watchdog'а: разбудить позже, если по задаче так ничего
+                # и не произошло. Ставим только на «никто не упомянут» — при явном
+                # упоминании самого себя автор комментария сознательно не звал никого.
+                event["_mention_pending"] = reason == "комментарий без @упоминания"
+        else:
+            log(f"ev#{event.get('id')}: {reason} — работаем по базовому правилу")
 
-    text = compose_text(cfg, role, event, meta)
+    if roles is None:
+        if actor == assignee:
+            roles = [ROLE_MANAGER]
+        else:
+            if actor != author:
+                # Оператор или третий участник доски. Сторонний ход — это почти всегда
+                # вводная в работу, а не приёмка, поэтому адресат — исполнитель.
+                log(f"ev#{event.get('id')}: actor={actor} не автор и не исполнитель задачи "
+                    f"{event.get('num')} — будим исполнителя")
+            roles = [ROLE_EXECUTOR]
 
-    if role == ROLE_MANAGER:
-        # Тимлид всегда в своём топике: ни дефолт проекта, ни временный топик задачи
-        # ему не подходят — он ведёт инженерный workflow по всем проектам.
-        thread = service_manager_thread(cfg)
-        if not thread:
-            log(f"ev#{event.get('id')}: некуда будить Тимлида (teamlead_thread/manager_thread не задан)")
-            return []
-        return [(thread, text, role)]
-
-    return [(int(meta.get("thread") or 0), text, role)]
+    targets: list[tuple[int, str, str]] = []
+    for role in roles:
+        text = compose_text(cfg, role, event, meta)
+        if role == ROLE_MANAGER:
+            # Тимлид всегда в своём топике: ни дефолт проекта, ни временный топик задачи
+            # ему не подходят — он ведёт инженерный workflow по всем проектам.
+            thread = service_manager_thread(cfg)
+            if not thread:
+                log(f"ev#{event.get('id')}: некуда будить Тимлида (teamlead_thread/manager_thread не задан)")
+                continue
+            targets.append((thread, text, role))
+        else:
+            targets.append((int(meta.get("thread") or 0), text, role))
+    return targets
 
 
 def event_task_key(event: dict) -> str:
@@ -726,19 +821,122 @@ def alert_manager(cfg: dict, event: dict, sent_this_pass: int, kind: str = "unma
     return True
 
 
+def deliver_event(cfg: dict, ev: dict, meta: dict, chat_id: int, db_path: str, dry: bool,
+                  alerts: int, ignore_mentions: bool = False) -> tuple[int, int]:
+    """
+    Вычислить адресатов события и поставить триггеры. Возвращает (доставлено, алертов).
+
+    Вынесено из process_once, чтобы watchdog переигрывал отложенный комментарий тем
+    же кодом, а не своей копией правил про ignore-флаг и временный топик.
+    """
+    delivered = 0
+    targets = targets_for_event(cfg, ev, meta, ignore_mentions=ignore_mentions)
+    # Поля задачи спрашиваем ТОЛЬКО когда trigger реально будет: на событие,
+    # которое и так никого не будит (create, начальная/финальная стадия,
+    # ход в одиночку), лишний HTTP не нужен.
+    if targets:
+        ignored, ignore_raw = task_ignored(cfg, ev)
+        if ignored:
+            log(f"ev#{ev.get('id')}: {TASK_IGNORE_FIELD}={ignore_raw} — задача ведётся "
+                f"вручную, trigger не нужен")
+            targets = []
+    # Временный топик — только ради исполнителя: Менеджеру override не
+    # адресован. Второго HTTP не будет, поля уже в кэше прохода.
+    if any(role == ROLE_EXECUTOR for _, _, role in targets):
+        override, ov_reason, ov_raw = task_override_thread(cfg, ev)
+        if ov_reason == "invalid":
+            # Тихий откат в дефолт запустил бы задачу не в том топике —
+            # ровно то, чего override должен был избежать. Молчать нельзя.
+            ev["_bad_override"] = ov_raw
+            if alert_manager(cfg, ev, alerts, kind="bad_override"):
+                alerts += 1
+            targets = []
+        elif override:
+            log(f"ev#{ev.get('id')}: {TASK_THREAD_FIELD}={override} — временный топик "
+                f"вместо дефолтного {meta.get('thread')}")
+            targets = [(override if role == ROLE_EXECUTOR else th, text, role)
+                       for th, text, role in targets]
+
+    for thread_id, text, role in targets:
+        if dry:
+            log(f"[dry] trigger → thread {thread_id} ({role}): {text[:80]}")
+        else:
+            trigger_id = enqueue_trigger(db_path, chat_id, thread_id, text, role=role)
+            log(f"trigger#{trigger_id} → thread {thread_id} (ev#{ev.get('id')} {ev.get('action')} "
+                f"{ev.get('project_key')}/{ev.get('num')})")
+        delivered += 1
+    return delivered, alerts
+
+
+def flush_comment_watchdog(cfg: dict, chat_id: int, db_path: str, dry: bool,
+                           settled: set[str], alerts: int,
+                           now: float | None = None) -> tuple[int, int]:
+    """
+    Переиграть отложенные комментарии без упоминания, на которые никто не отреагировал.
+
+    Комментарий без `@логин` намеренно никого не будит — но если по задаче с тех пор
+    так ничего и не произошло, молчание превращается в зависшую карточку. Через окно
+    `comment_watchdog_seconds` событие доставляется по базовому правилу.
+    """
+    window = int(cfg.get("comment_watchdog_seconds", DEFAULT_COMMENT_WATCHDOG_SECONDS))
+    pending = read_pending(cfg)
+    if not pending:
+        return 0, alerts
+    now = now if now is not None else time.time()
+    delivered = 0
+    keep: list[dict] = []
+    for item in pending:
+        ev = item.get("event") or {}
+        if item.get("task") in settled:
+            log(f"watchdog: ev#{ev.get('id')} снят — по задаче {ev.get('num')} уже был ход")
+            continue
+        if window <= 0 or now - float(item.get("at") or 0) < window:
+            keep.append(item)
+            continue
+        try:
+            meta, reason = resolve_project(cfg, str(ev.get("project_key") or ""))
+            if reason in ("rest_error", "unmapped"):
+                # Разбираться с непривязанным проектом — работа основного цикла,
+                # он это уже сделал на самом событии. Держим до следующего прохода.
+                keep.append(item)
+                continue
+            log(f"watchdog: ev#{ev.get('id')} — комментарий по задаче {ev.get('num')} "
+                f"без реакции {int(now - float(item.get('at') or 0))}s, будим по базовому правилу")
+            # Адресат должен понимать, почему его будят с задержкой и без упоминания.
+            ev["note"] = ("(комментарий без @упоминания, по задаче с тех пор ничего не "
+                          "происходило) " + str(ev.get("note") or "").strip())
+            got, alerts = deliver_event(cfg, ev, meta, chat_id, db_path, dry, alerts,
+                                        ignore_mentions=True)
+            delivered += got
+        except Exception as exc:  # noqa: BLE001 — одна кривая запись не должна рушить проход
+            log(f"ОШИБКА watchdog на ev#{ev.get('id')}: {exc}")
+    if len(keep) != len(pending):
+        write_pending(cfg, keep)
+    return delivered, alerts
+
+
 def process_once(cfg: dict) -> int:
     since = read_cursor(cfg)
     data = fetch_events(cfg, since)
     events = data.get("events") or []
-    if not events:
-        return 0
 
     chat_id = int(cfg["default_chat_id"])
     db_path = os.path.expanduser(cfg["jarvis_db"])
     dry = bool(cfg.get("dry_run", False))
+    if not events:
+        # Пустой проход — самый частый случай, и ровно в нём watchdog и должен
+        # срабатывать: по задаче ничего не происходит, отложенный комментарий висит.
+        _task_fields_cache.clear()
+        got, _ = flush_comment_watchdog(cfg, chat_id, db_path, dry, set(), 0)
+        return got
+
     delivered = 0
     alerts = 0
     interrupted = False
+    # Задачи, по которым в этом проходе что-то произошло, и новые отложенные
+    # комментарии — то и другое для watchdog'а в конце прохода.
+    settled: set[str] = set()
+    pending_new: list[dict] = []
     skipped_comments = coalesced_comment_ids(
         events,
         int(cfg.get("comment_move_coalesce_seconds", DEFAULT_COMMENT_MOVE_COALESCE_SECONDS)),
@@ -749,6 +947,10 @@ def process_once(cfg: dict) -> int:
     for ev in events:
         ev_id = int(ev.get("id") or 0)
         try:
+            if str(ev.get("action") or "") == "move":
+                # Смена стадии закрывает вопрос по задаче, даже если сама никого не
+                # разбудила (финальная стадия): отложенный комментарий уже неактуален.
+                settled.add(event_task_key(ev))
             if ev_id in skipped_comments:
                 log(f"ev#{ev_id}: comment схлопнут с последующим move этой же задачи/актора")
                 write_cursor(cfg, ev_id)
@@ -779,42 +981,18 @@ def process_once(cfg: dict) -> int:
                 elif alert_manager(cfg, ev, alerts):
                     alerts += 1
             else:
-                targets = targets_for_event(cfg, ev, meta)
-                # Поля задачи спрашиваем ТОЛЬКО когда trigger реально будет: на событие,
-                # которое и так никого не будит (create, начальная/финальная стадия,
-                # ход в одиночку), лишний HTTP не нужен.
-                if targets:
-                    ignored, ignore_raw = task_ignored(cfg, ev)
-                    if ignored:
-                        log(f"ev#{ev_id}: {TASK_IGNORE_FIELD}={ignore_raw} — задача ведётся "
-                            f"вручную, trigger не нужен")
-                        targets = []
-                # Временный топик — только ради исполнителя: Менеджеру override не
-                # адресован. Второго HTTP не будет, поля уже в кэше прохода.
-                if any(role == ROLE_EXECUTOR for _, _, role in targets):
-                    override, ov_reason, ov_raw = task_override_thread(cfg, ev)
-                    if ov_reason == "invalid":
-                        # Тихий откат в дефолт запустил бы задачу не в том топике —
-                        # ровно то, чего override должен был избежать. Молчать нельзя.
-                        ev["_bad_override"] = ov_raw
-                        if alert_manager(cfg, ev, alerts, kind="bad_override"):
-                            alerts += 1
-                        targets = []
-                    elif override:
-                        log(f"ev#{ev_id}: {TASK_THREAD_FIELD}={override} — временный топик "
-                            f"вместо дефолтного {meta.get('thread')}")
-                        targets = [(override if role == ROLE_EXECUTOR else th, text, role)
-                                   for th, text, role in targets]
-
-                for thread_id, text, role in targets:
-                    if dry:
-                        log(f"[dry] trigger → thread {thread_id} ({role}): {text[:80]}")
-                    else:
-                        trigger_id = enqueue_trigger(db_path, chat_id, thread_id, text,
-                                                     role=role)
-                        log(f"trigger#{trigger_id} → thread {thread_id} (ev#{ev_id} {ev.get('action')} "
-                            f"{ev.get('project_key')}/{ev.get('num')})")
-                    delivered += 1
+                got, alerts = deliver_event(cfg, ev, meta, chat_id, db_path, dry, alerts)
+                delivered += got
+                if got:
+                    # По задаче был ход — отложенным комментариям по ней watchdog
+                    # больше не нужен.
+                    settled.add(event_task_key(ev))
+                elif ev.pop("_mention_pending", False):
+                    pending_new.append({
+                        "event": {k: v for k, v in ev.items() if not k.startswith("_")},
+                        "task": event_task_key(ev),
+                        "at": time.time(),
+                    })
         except Exception as exc:  # noqa: BLE001 — одно кривое событие не должно рушить цикл
             log(f"ОШИБКА на событии ev#{ev_id}: {exc}")
         # Курсор двигаем после КАЖДОГО события — краш переиграет максимум одно.
@@ -827,6 +1005,14 @@ def process_once(cfg: dict) -> int:
         cursor = int(data.get("cursor") or since)
         if cursor > read_cursor(cfg):
             write_cursor(cfg, cursor)
+
+    if pending_new:
+        write_pending(cfg, read_pending(cfg) + pending_new)
+    if not interrupted:
+        # На прерванном проходе settled неполон — лучше подождать следующего, чем
+        # разбудить по задаче, ход по которой уже лежит в необработанном хвосте.
+        got, alerts = flush_comment_watchdog(cfg, chat_id, db_path, dry, settled, alerts)
+        delivered += got
 
     return delivered
 
