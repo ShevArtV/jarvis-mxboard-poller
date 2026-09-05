@@ -729,6 +729,23 @@ check("переход в финальную стадию опознан",
       poller.is_task_closed(ev(id=330, to="closed"), META), True)
 check("промежуточная стадия — не закрытие",
       poller.is_task_closed(ev(id=331, to="review"), META), False)
+# 05.09.2026: карточку 2609-41 закрыло событие action=close, а проверка ждала
+# только move — сеансы обоих участников остались жить со всей отработанной задачей.
+check("action=close опознан как закрытие",
+      poller.is_task_closed(ev(id=333, action="close", to="done"), META), True)
+check("action=close опознан и без прочитанных колонок проекта",
+      poller.is_task_closed(ev(id=334, action="close", to="done"),
+                            {**META, "final_stage": ""}), True)
+check("закрытая карточка никого не будит",
+      poller.targets_for_event(CFG, ev(id=335, action="close", to="done"), META), [])
+check("закрытая карточка молчит и с отключённым гейтом стадий",
+      poller.targets_for_event(CFG, ev(id=336, action="close", to="done"),
+                               {**META, "start_stage": "", "final_stage": ""}), [])
+check("comment перед close той же задачи/актора схлопывается",
+      poller.coalesced_comment_ids([
+          ev(id=337, action="comment", actor_id=MANAGER, note="итог"),
+          ev(id=338, action="close", actor_id=MANAGER, to="closed"),
+      ]), {337})
 
 _closes = poller.schedule_session_closes(
     {**CFG, "jarvis_db": "/nonexistent/x.db"}, ev(id=332, to="closed"), META)

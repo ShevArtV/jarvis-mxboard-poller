@@ -88,6 +88,15 @@ EXECUTOR_REPORT_INSTRUCTION = (
     "с результатом: что сделано, что проверено и какие ограничения остались."
 )
 
+# Смена стадии приходит двумя разными action: обычный переход — `move`, перевод в
+# финальную колонку — `close` (mxBoard называет его отдельно). Везде, где важен сам
+# факт смены стадии, сравнивать надо с этим набором, а не с одним `move`: 05.09.2026
+# по карточке 2609-41 закрытие пришло как `close`, is_task_closed() его не узнал и
+# сеансы участников остались незакрытыми.
+MOVE_ACTIONS = ("move", "close")
+# События, которые вообще участвуют в схлопывании и адресации.
+HANDOFF_ACTIONS = MOVE_ACTIONS + ("comment",)
+
 DEFAULT_COMMENT_DEBOUNCE_SECONDS = 20
 DEFAULT_COMMENT_MOVE_COALESCE_SECONDS = 120
 # Комментарий без упоминания никого не будит (см. targets_for_event). Чтобы задача
@@ -636,6 +645,9 @@ def targets_for_event(cfg: dict, event: dict, meta: dict,
     # дорабатывается. Работу открывает первый ручной ход автора.
     if action not in ("move", "comment"):
         return []
+    # `close` до этой ветки не доходит и доходить не должен: закрытая карточка не
+    # будит никого независимо от того, прочитался ли гейт стадий (при HTTP-ошибке
+    # /columns гейт отключается, и close начал бы будить обоих участников).
 
     # Для `move` стадия события — целевая колонка; для `comment` — текущая стадия
     # карточки (REST отдаёт её с mxBoard 2.4.1). Пустая — старая версия пакета: тогда
@@ -715,7 +727,7 @@ def coalesced_comment_ids(events: list[dict], window_seconds: int = DEFAULT_COMM
     for event in reversed(events):
         action = str(event.get("action") or "")
         key = (event_task_key(event), int(event.get("actor_id") or 0))
-        if action == "move":
+        if action in MOVE_ACTIONS:
             moved_after[key] = int(event.get("createdon") or 0)
         elif action == "comment" and key in moved_after:
             ev_id = int(event.get("id") or 0)
@@ -747,7 +759,7 @@ def superseded_event_ids(events: list[dict]) -> set[int]:
     last: dict[tuple[str, str, int], int] = {}
     for event in events:
         action = str(event.get("action") or "")
-        if action not in ("move", "comment"):
+        if action not in HANDOFF_ACTIONS:
             continue
         ev_id = int(event.get("id") or 0)
         if not ev_id:
@@ -757,7 +769,7 @@ def superseded_event_ids(events: list[dict]) -> set[int]:
     return {
         int(e.get("id") or 0)
         for e in events
-        if str(e.get("action") or "") in ("move", "comment")
+        if str(e.get("action") or "") in HANDOFF_ACTIONS
         and int(e.get("id") or 0)
         and int(e.get("id") or 0) not in keep
     }
@@ -1038,8 +1050,16 @@ def deliver_event(cfg: dict, ev: dict, meta: dict, chat_id: int, db_path: str, d
 
 
 def is_task_closed(event: dict, meta: dict) -> bool:
-    """Карточка переведена в финальную стадию проекта."""
-    if str(event.get("action") or "") != "move":
+    """Карточка переведена в финальную стадию проекта.
+
+    `action = close` — прямое заявление доски о закрытии: ему верим без сверки с
+    `final_stage`, иначе закрытие теряется, когда колонки проекта не прочитались.
+    Ветка с `move` остаётся для досок, которые отдельного action не шлют.
+    """
+    action = str(event.get("action") or "")
+    if action == "close":
+        return True
+    if action != "move":
         return False
     final = str(meta.get("final_stage") or "").strip()
     return bool(final) and str(event.get("to") or "").strip() == final
@@ -1204,7 +1224,7 @@ def process_once(cfg: dict) -> int:
     for ev in events:
         ev_id = int(ev.get("id") or 0)
         try:
-            if str(ev.get("action") or "") == "move":
+            if str(ev.get("action") or "") in MOVE_ACTIONS:
                 # Смена стадии закрывает вопрос по задаче, даже если сама никого не
                 # разбудила (финальная стадия): отложенный комментарий уже неактуален.
                 settled.add(event_task_key(ev))
