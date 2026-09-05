@@ -495,6 +495,8 @@ def run(events, fields_payload, projects_map, cfg_extra=None):
         os.remove(STATE)
     if not (cfg_extra or {}).get("_keep_pending") and os.path.exists(poller.pending_path(cfg)):
         os.remove(poller.pending_path(cfg))
+    if os.path.exists(poller.close_pending_path(cfg)):
+        os.remove(poller.close_pending_path(cfg))
     poller.process_once(cfg)
     return sent
 
@@ -556,7 +558,9 @@ check("кулдаун: два кривых события одной задач�
       [(77, "alert")])
 
 check("потолок алертов за проход",
-      len(run([ev(id=20 + i, num=f"2607-{i}") for i in range(5)],
+      # task_id обязан различаться: события одной задачи от одного актора
+      # схлопываются в одну побудку (superseded_event_ids).
+      len(run([ev(id=20 + i, num=f"2607-{i}", task_id=100 + i) for i in range(5)],
               {"execution_thread": "плохо"}, {"mxboard": 9411},
               {"max_alerts_per_pass": 2})),
       2)
@@ -663,6 +667,142 @@ if os.path.exists(poller.pending_path(PCFG)):
     os.remove(poller.pending_path(PCFG))
 
 poller.enqueue_trigger = real_enqueue_trigger
+
+
+# --- Экономия контекста: одна побудка на пачку, закрытие сеансов, автозапуск очереди.
+
+print("\nsuperseded_event_ids (пачка одной задачи/актора -> одна побудка):")
+check("два move одного актора: остаётся последний",
+      poller.superseded_event_ids([ev(id=300), ev(id=301)]),
+      {300})
+check("два комментария одного актора: остаётся последний",
+      poller.superseded_event_ids([ev(id=302, action="comment"), ev(id=303, action="comment")]),
+      {302})
+check("comment и move не смешиваются (их схлопывает другое правило)",
+      poller.superseded_event_ids([ev(id=304, action="comment"), ev(id=305)]),
+      set())
+check("разные акторы — два разных хода",
+      poller.superseded_event_ids([ev(id=306), ev(id=307, actor_id=EXECUTOR)]),
+      set())
+check("разные задачи не схлопываются",
+      poller.superseded_event_ids([ev(id=308, task_id=1), ev(id=309, task_id=2)]),
+      set())
+
+print("\nавтозапуск очереди придерживается:")
+now = time.time()
+check("свежий queue-move придержан",
+      poller.should_defer_queue_autostart(
+          CFG, ev(id=310, channel="queue", createdon=int(now)), now),
+      True)
+check("выдержавший задержку queue-move идёт в работу",
+      poller.should_defer_queue_autostart(
+          CFG, ev(id=311, channel="queue", createdon=int(now) - 60), now),
+      False)
+check("обычный ход человека не придерживается",
+      poller.should_defer_queue_autostart(
+          CFG, ev(id=312, channel="ui", createdon=int(now)), now),
+      False)
+check("queue_start_delay_seconds=0 выключает придержку",
+      poller.should_defer_queue_autostart(
+          {**CFG, "queue_start_delay_seconds": 0},
+          ev(id=313, channel="queue", createdon=int(now)), now),
+      False)
+
+print("\nпризнак очереди в тексте побудки:")
+check("карточка в очереди -> закрывать без оператора",
+      "id 3" in poller.compose_text(CFG, poller.ROLE_MANAGER,
+                                    ev(id=320, to="review", queue=3), META),
+      True)
+check("одиночная карточка -> только по разрешению оператора",
+      "Очередь: нет" in poller.compose_text(
+          CFG, poller.ROLE_MANAGER, ev(id=321, to="review", queue=0), META),
+      True)
+
+print("\nзакрытие карточки закрывает сеансы участников:")
+check("переход в финальную стадию опознан",
+      poller.is_task_closed(ev(id=330, to="closed"), META), True)
+check("промежуточная стадия — не закрытие",
+      poller.is_task_closed(ev(id=331, to="review"), META), False)
+
+_closes = poller.schedule_session_closes(
+    {**CFG, "jarvis_db": "/nonexistent/x.db"}, ev(id=332, to="closed"), META)
+check("гасим оба сеанса: исполнителя и Тимлида",
+      sorted((c["thread"], c["who"]) for c in _closes),
+      sorted([(9411, "executor"), (77, "manager")]))
+
+# Живая sqlite: занятость топика и постановка close_requested — единственное, что
+# поллер делает с базой бота напрямую.
+import sqlite3 as _sq  # noqa: E402
+
+_DB = STATE + ".bot.db"
+if os.path.exists(_DB):
+    os.remove(_DB)
+_conn = _sq.connect(_DB)
+_conn.executescript("""
+CREATE TABLE sessions (chat_id INTEGER, thread_id INTEGER, last_activity_at TEXT,
+                       close_requested TEXT, updated_at TEXT);
+CREATE TABLE jobs (chat_id INTEGER, thread_id INTEGER, status TEXT);
+CREATE TABLE agent_triggers (chat_id INTEGER, thread_id INTEGER, status TEXT);
+INSERT INTO sessions VALUES (-1, 9411, '2026-09-05T10:00:00', NULL, '2026-09-05T10:00:00');
+INSERT INTO sessions VALUES (-1, 77, '2026-09-05T10:00:00', NULL, '2026-09-05T10:00:00');
+INSERT INTO agent_triggers VALUES (-1, 77, 'in_progress');
+""")
+_conn.commit()
+_conn.close()
+
+check("топик с незакрытым триггером занят", poller.topic_busy(_DB, -1, 77), True)
+check("свободный топик не занят", poller.topic_busy(_DB, -1, 9411), False)
+check("нет базы -> считаем занятым (не убиваем вслепую)",
+      poller.topic_busy("/nonexistent/x.db", -1, 9411), True)
+
+_CCFG = {**CFG, "state_file": STATE, "dry_run": False}
+if os.path.exists(poller.close_pending_path(_CCFG)):
+    os.remove(poller.close_pending_path(_CCFG))
+check("закрыт только свободный топик, занятый ждёт",
+      poller.flush_session_closes(_CCFG, -1, _DB, False, [
+          {"thread": 9411, "who": "executor", "task": "id:29", "num": "1", "at": time.time()},
+          {"thread": 77, "who": "manager", "task": "id:29", "num": "1", "at": time.time()},
+      ]),
+      1)
+check("заявка по занятому топику осталась в очереди",
+      [i["thread"] for i in poller.read_close_pending(_CCFG)], [77])
+
+_conn = _sq.connect(_DB)
+check("close_requested проставлен исполнителю",
+      _conn.execute("SELECT close_requested IS NOT NULL FROM sessions "
+                    "WHERE thread_id = 9411").fetchone()[0], 1)
+_conn.execute("DELETE FROM agent_triggers")
+_conn.commit()
+_conn.close()
+
+check("освободившийся топик закрывается следующим проходом",
+      poller.flush_session_closes(_CCFG, -1, _DB, False, []), 1)
+check("очередь заявок опустела", poller.read_close_pending(_CCFG), [])
+check("повторное закрытие уже закрытого сеанса ничего не делает",
+      poller.flush_session_closes(_CCFG, -1, _DB, False, [
+          {"thread": 77, "who": "manager", "task": "id:29", "num": "1", "at": time.time()},
+      ]),
+      0)
+
+for _p in (_DB, poller.close_pending_path(_CCFG)):
+    if os.path.exists(_p):
+        os.remove(_p)
+
+# e2e самого частого хвоста прогона: карточку закрыли, mxBoard тут же двинул
+# следующую задачу очереди. Закрытие никого не будит, автозапуск придержан до
+# следующего прохода — иначе новая задача стартует в сеансе, который сейчас гасят.
+_now = int(time.time())
+check("close + автозапуск очереди: ни одной побудки в этом проходе",
+      run([ev(id=340, to="closed", createdon=_now),
+           ev(id=341, task_id=30, num="2607-98", channel="queue", to="inbox",
+              createdon=_now)],
+          {"poller_ignore": "", "execution_thread": ""}, {"mxboard": 9411}),
+      [])
+check("сеансы обоих участников заказаны на закрытие",
+      sorted(i["thread"] for i in poller.read_close_pending({**CFG, "state_file": STATE})),
+      [77, 9411])
+if os.path.exists(poller.close_pending_path({**CFG, "state_file": STATE})):
+    os.remove(poller.close_pending_path({**CFG, "state_file": STATE}))
 
 
 print("\nconfig_candidates (--config):")

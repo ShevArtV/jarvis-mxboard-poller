@@ -94,6 +94,16 @@ DEFAULT_COMMENT_MOVE_COALESCE_SECONDS = 120
 # не зависла молча, такой комментарий кладётся в pending и через это окно всё-таки
 # доставляется по общему правилу «будим второго участника». 0 — watchdog выключен.
 DEFAULT_COMMENT_WATCHDOG_SECONDS = 1800
+# Закрытие карточки: mxBoard сам двигает следующую задачу очереди (QueueService,
+# channel='queue'), и её побудка прилетает в ту же секунду, что и `close`. Если
+# отдать её сразу, она попадёт в сеанс, который мы прямо сейчас закрываем, — и
+# новая задача начнётся в контексте предыдущей. Придерживаем автозапуск на это
+# окно: закрытие сеансов идёт через bot_state.db, воркер бота опрашивает его
+# раз в 2 с, одного такта поллера хватает с запасом.
+DEFAULT_QUEUE_START_DELAY_SECONDS = 20
+# Сколько ждать освобождения топика, прежде чем закрыть сеанс принудительно.
+# Топик занят — по нему идёт ход агента; убивать его посреди работы нельзя.
+DEFAULT_CLOSE_WAIT_SECONDS = 1800
 START_ACK_RE = re.compile(r"^начал[а]? выполнение[.!]?$", re.IGNORECASE)
 # Логин MODX: буквы, цифры и `._-`. Собаку перед ним требуем, точку после — нет
 # (`@ai-agent,` и `@ai-agent.` — то же упоминание, хвост в логин не втягиваем).
@@ -174,22 +184,42 @@ def pending_path(cfg: dict) -> str:
     return state_path(cfg) + ".pending.json"
 
 
-def read_pending(cfg: dict) -> list[dict]:
+def close_pending_path(cfg: dict) -> str:
+    """Запрошенные закрытия сеансов, ждущие освобождения топика."""
+    return state_path(cfg) + ".closes.json"
+
+
+def _read_json_list(path: str) -> list[dict]:
     try:
-        with open(pending_path(cfg), "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
     except (FileNotFoundError, ValueError):
         return []
     return data if isinstance(data, list) else []
 
 
-def write_pending(cfg: dict, items: list[dict]) -> None:
-    p = pending_path(cfg)
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    tmp = p + ".tmp"
+def _write_json_list(path: str, items: list[dict]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(items, fh, ensure_ascii=False)
-    os.replace(tmp, p)
+    os.replace(tmp, path)
+
+
+def read_pending(cfg: dict) -> list[dict]:
+    return _read_json_list(pending_path(cfg))
+
+
+def write_pending(cfg: dict, items: list[dict]) -> None:
+    _write_json_list(pending_path(cfg), items)
+
+
+def read_close_pending(cfg: dict) -> list[dict]:
+    return _read_json_list(close_pending_path(cfg))
+
+
+def write_close_pending(cfg: dict, items: list[dict]) -> None:
+    _write_json_list(close_pending_path(cfg), items)
 
 
 def rest_get(cfg: dict, path: str, **params) -> dict:
@@ -517,6 +547,18 @@ def compose_text(cfg: dict, role: str, event: dict, meta: dict | None = None) ->
     texts = cfg.get("texts") or {}
     tpl = texts.get(key) or TEXT_DEFAULTS.get(key, "Событие «{action}» по задаче {tag} «{title}».")
     text = tpl.format(**fields)
+    # Признак очереди. Без него агент не отличает карточку в реальной очереди (её
+    # закрывает Менеджер сам, иначе очередь встанет) от одиночной, где перевод в
+    # `done` требует разрешения оператора. 05.09.2026 карточка с queue_id = 0 была
+    # закрыта автоматически именно потому, что признак до Тимлида не доходил.
+    queue_id = int(event.get("queue") or 0)
+    text += (
+        f"\n\nОчередь: id {queue_id} — карточка в очереди, закрывать её после "
+        "проверки результата не спрашивая оператора."
+        if queue_id
+        else "\n\nОчередь: нет — карточка одиночная, перевод в `done` только по "
+             "явному разрешению оператора."
+    )
     if stage_prompt and stage_prompt not in text:
         text += f"\n\nИнструкция стадии «{stage}»:\n{stage_prompt}"
     if role == ROLE_EXECUTOR and not stage_prompt and EXECUTOR_REPORT_INSTRUCTION not in text:
@@ -678,6 +720,68 @@ def coalesced_comment_ids(events: list[dict], window_seconds: int = DEFAULT_COMM
     return skipped
 
 
+def superseded_event_ids(events: list[dict]) -> set[int]:
+    """
+    Пачка однотипных событий одной задачи от одного актора → одна побудка.
+
+    Агент за ход может двинуть карточку дважды или дописать несколько
+    комментариев подряд; адресат один и тот же, а побудок он получал столько же,
+    сколько событий, и каждая стоила ему полного перечитывания контекста.
+    Оставляем последнее событие ключа: в нём актуальная стадия и свежий текст.
+
+    Ключ намеренно узкий — задача + действие + актор. Смешивать разные действия
+    нельзя (`comment` и `move` адресуются разным ролям, их схлопывает отдельное
+    правило `coalesced_comment_ids`), разных акторов — тоже: два участника,
+    сказавшие своё, это два разных хода.
+    """
+    last: dict[tuple[str, str, int], int] = {}
+    for event in events:
+        action = str(event.get("action") or "")
+        if action not in ("move", "comment"):
+            continue
+        ev_id = int(event.get("id") or 0)
+        if not ev_id:
+            continue
+        last[(event_task_key(event), action, int(event.get("actor_id") or 0))] = ev_id
+    keep = set(last.values())
+    return {
+        int(e.get("id") or 0)
+        for e in events
+        if str(e.get("action") or "") in ("move", "comment")
+        and int(e.get("id") or 0)
+        and int(e.get("id") or 0) not in keep
+    }
+
+
+def is_queue_autostart(event: dict) -> bool:
+    """Переход, сделанный не человеком и не агентом, а самим mxBoard.
+
+    Закрывая карточку, `QueueService` двигает следующую задачу очереди в
+    стартовую колонку в той же транзакции и помечает событие каналом `queue`.
+    """
+    return str(event.get("action") or "") == "move" and str(event.get("channel") or "") == "queue"
+
+
+def should_defer_queue_autostart(cfg: dict, event: dict, now: float | None = None) -> bool:
+    """Придержать автозапуск очереди, пока закрываются сеансы по прошлой карточке.
+
+    Событие приходит в ту же секунду, что и `close`, а закрытие сеанса поллер
+    только запрашивает — доводит его бот. Отдать побудку сразу значит запустить
+    новую задачу в контексте предыдущей, ровно от чего мы и закрываем сеанс.
+    Задержка отсчитывается от времени события, а не от прохода: так она работает
+    и когда `close` и автозапуск разъехались по разным батчам.
+    """
+    if not is_queue_autostart(event):
+        return False
+    createdon = int(event.get("createdon") or 0)
+    if createdon <= 0:
+        return False
+    delay = int(cfg.get("queue_start_delay_seconds", DEFAULT_QUEUE_START_DELAY_SECONDS))
+    if delay <= 0:
+        return False
+    return (now if now is not None else time.time()) - createdon < delay
+
+
 def is_start_ack_comment(event: dict) -> bool:
     """Технический ack исполнителя не является handoff'ом автору."""
     if str(event.get("action") or "") != "comment":
@@ -736,6 +840,61 @@ def enqueue_trigger(db_path: str, chat_id: int, thread_id: int, text: str,
         return int(cur.lastrowid)
     finally:
         conn.close()
+
+
+def topic_busy(db_path: str, chat_id: int, thread_id: int) -> bool:
+    """Идёт ли сейчас работа по топику: незавершённая задача или триггер.
+
+    Активный процесс агента виден только боту (`active_procs` у него в памяти),
+    но строка очереди, ради которой этот процесс запущен, лежит в базе — по ней
+    занятость и определяем. Ошибка чтения трактуется как «занят»: лишний такт
+    ожидания дешевле, чем убитый посреди хода агент.
+    """
+    try:
+        conn = sqlite3.connect(db_path, timeout=15)
+        try:
+            for table in ("jobs", "agent_triggers"):
+                row = conn.execute(
+                    f"SELECT 1 FROM {table} WHERE chat_id = ? AND thread_id = ? "
+                    "AND status IN ('pending', 'in_progress') LIMIT 1",
+                    (chat_id, thread_id),
+                ).fetchone()
+                if row:
+                    return True
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        log(f"не смог проверить занятость топика {thread_id}: {exc} — считаю занятым")
+        return True
+    return False
+
+
+def request_session_close(db_path: str, chat_id: int, thread_id: int) -> bool:
+    """Пометить сеанс топика на закрытие. False — сеанса нет или он уже закрыт.
+
+    Дальше работает бот (`close_requests_worker`): гасит процессы топика, чего
+    поллер сделать не может, и пишет в топик уведомление. Поле `close_requested`
+    появилось в sessions 2026-07; на старой базе колонки нет — тогда молча
+    отступаем, закрытие сеанса не настолько критично, чтобы ронять проход.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        conn = sqlite3.connect(db_path, timeout=15)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            cur = conn.execute(
+                "UPDATE sessions SET close_requested = ?, updated_at = ? "
+                "WHERE chat_id = ? AND thread_id = ? AND last_activity_at IS NOT NULL "
+                "AND close_requested IS NULL",
+                (now, now, chat_id, thread_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        log(f"не смог запросить закрытие сеанса в топике {thread_id}: {exc}")
+        return False
 
 
 # Антиспам эскалаций: причина одна на проект, а событий по нему может прийти пачка —
@@ -868,6 +1027,87 @@ def deliver_event(cfg: dict, ev: dict, meta: dict, chat_id: int, db_path: str, d
     return delivered, alerts
 
 
+def is_task_closed(event: dict, meta: dict) -> bool:
+    """Карточка переведена в финальную стадию проекта."""
+    if str(event.get("action") or "") != "move":
+        return False
+    final = str(meta.get("final_stage") or "").strip()
+    return bool(final) and str(event.get("to") or "").strip() == final
+
+
+def schedule_session_closes(cfg: dict, ev: dict, meta: dict) -> list[dict]:
+    """
+    Заявки на закрытие сеансов обоих участников закрытой карточки.
+
+    Отработанная карточка — весь контекст сеанса: постановка, лента комментариев,
+    разведка по коду. Дальше он только переносится в следующую задачу и оплачивается
+    заново каждым ходом. Закрываем сеанс исполнителя (топик задачи или дефолтный
+    топик проекта) и сеанс Тимлида — оба всё равно перезапускаются первым же
+    следующим триггером, уже с чистым контекстом.
+    """
+    threads: list[dict] = []
+    exec_thread = int(meta.get("thread") or 0)
+    override, ov_reason, _ = task_override_thread(cfg, ev)
+    if ov_reason != "invalid" and override:
+        exec_thread = override
+    if exec_thread:
+        threads.append({"thread": exec_thread, "who": ROLE_EXECUTOR})
+    manager_thread = service_manager_thread(cfg)
+    if manager_thread:
+        threads.append({"thread": manager_thread, "who": ROLE_MANAGER})
+    now = time.time()
+    return [dict(t, task=event_task_key(ev), num=str(ev.get("num") or ""), at=now) for t in threads]
+
+
+def flush_session_closes(cfg: dict, chat_id: int, db_path: str, dry: bool,
+                         new_items: list[dict], now: float | None = None) -> int:
+    """
+    Исполнить заявки на закрытие сеансов, пропуская занятые топики.
+
+    Топик занят — по нему прямо сейчас идёт ход (обычно это сам Тимлид, который
+    только что и закрыл карточку). Убивать его посреди работы нельзя, поэтому
+    заявка ждёт следующего прохода. Через `close_wait_seconds` заявка снимается:
+    топик, не освободившийся за полчаса, занят уже не этой карточкой.
+    """
+    stored = read_close_pending(cfg)
+    items = stored + list(new_items)
+    if not items:
+        return 0
+    now = now if now is not None else time.time()
+    wait = int(cfg.get("close_wait_seconds", DEFAULT_CLOSE_WAIT_SECONDS))
+    closed = 0
+    keep: list[dict] = []
+    for item in items:
+        thread = int(item.get("thread") or 0)
+        if not thread:
+            continue
+        waited = now - float(item.get("at") or now)
+        if dry:
+            log(f"[dry] закрытие сеанса → thread {thread} ({item.get('who')}, "
+                f"задача {item.get('num')})")
+            closed += 1
+            continue
+        if topic_busy(db_path, chat_id, thread):
+            if wait > 0 and waited > wait:
+                log(f"закрытие сеанса в топике {thread} снято: топик занят "
+                    f"{int(waited)}s, это уже не задача {item.get('num')}")
+                continue
+            keep.append(item)
+            continue
+        if request_session_close(db_path, chat_id, thread):
+            log(f"сеанс топика {thread} ({item.get('who')}) помечен на закрытие "
+                f"после закрытия задачи {item.get('num')}")
+            closed += 1
+        else:
+            log(f"сеанс топика {thread} ({item.get('who')}) закрывать нечего "
+                f"(уже закрыт или закрытие запрошено)")
+    # Сравниваем с тем, что лежало на диске: новые заявки, целиком уехавшие в
+    # ожидание, равны `items`, но файлу о них ещё ничего не известно.
+    if keep != stored:
+        write_close_pending(cfg, keep)
+    return closed
+
+
 def flush_comment_watchdog(cfg: dict, chat_id: int, db_path: str, dry: bool,
                            settled: set[str], alerts: int,
                            now: float | None = None) -> tuple[int, int]:
@@ -928,6 +1168,9 @@ def process_once(cfg: dict) -> int:
         # срабатывать: по задаче ничего не происходит, отложенный комментарий висит.
         _task_fields_cache.clear()
         got, _ = flush_comment_watchdog(cfg, chat_id, db_path, dry, set(), 0)
+        # Закрытия, дожидавшиеся освобождения топика: пустой проход — как раз тот
+        # момент, когда ход агента, скорее всего, уже закончился.
+        flush_session_closes(cfg, chat_id, db_path, dry, [])
         return got
 
     delivered = 0
@@ -937,10 +1180,14 @@ def process_once(cfg: dict) -> int:
     # комментарии — то и другое для watchdog'а в конце прохода.
     settled: set[str] = set()
     pending_new: list[dict] = []
+    closes_new: list[dict] = []
+    # Задачи, закрытые в этом проходе: их дальнейшие события никого не будят.
+    closed_tasks: set[str] = set()
     skipped_comments = coalesced_comment_ids(
         events,
         int(cfg.get("comment_move_coalesce_seconds", DEFAULT_COMMENT_MOVE_COALESCE_SECONDS)),
     )
+    superseded = superseded_event_ids(events)
     # Кэш полей живёт ровно один проход: карточку могли поправить между проходами.
     _task_fields_cache.clear()
 
@@ -951,10 +1198,25 @@ def process_once(cfg: dict) -> int:
                 # Смена стадии закрывает вопрос по задаче, даже если сама никого не
                 # разбудила (финальная стадия): отложенный комментарий уже неактуален.
                 settled.add(event_task_key(ev))
+            if event_task_key(ev) in closed_tasks:
+                log(f"ev#{ev_id}: задача {ev.get('num')} закрыта в этом проходе — "
+                    f"событие никого не будит")
+                write_cursor(cfg, ev_id)
+                continue
             if ev_id in skipped_comments:
                 log(f"ev#{ev_id}: comment схлопнут с последующим move этой же задачи/актора")
                 write_cursor(cfg, ev_id)
                 continue
+            if ev_id in superseded:
+                log(f"ev#{ev_id}: перекрыт более поздним {ev.get('action')} этой же "
+                    f"задачи/актора в этом же проходе")
+                write_cursor(cfg, ev_id)
+                continue
+            if should_defer_queue_autostart(cfg, ev):
+                log(f"ev#{ev_id}: автозапуск очереди — жду закрытия сеансов по "
+                    f"предыдущей карточке")
+                interrupted = True
+                break
             if is_start_ack_comment(ev):
                 log(f"ev#{ev_id}: технический стартовый ack исполнителя — trigger не нужен")
                 write_cursor(cfg, ev_id)
@@ -981,6 +1243,13 @@ def process_once(cfg: dict) -> int:
                 elif alert_manager(cfg, ev, alerts):
                     alerts += 1
             else:
+                if is_task_closed(ev, meta):
+                    # Карточка закрыта: гасим отложенные комментарии по ней и
+                    # заказываем закрытие сеансов обоих участников.
+                    closed_tasks.add(event_task_key(ev))
+                    closes_new.extend(schedule_session_closes(cfg, ev, meta))
+                    log(f"ev#{ev_id}: задача {ev.get('num')} закрыта — сеансы участников "
+                        f"на закрытие")
                 got, alerts = deliver_event(cfg, ev, meta, chat_id, db_path, dry, alerts)
                 delivered += got
                 if got:
@@ -1008,6 +1277,9 @@ def process_once(cfg: dict) -> int:
 
     if pending_new:
         write_pending(cfg, read_pending(cfg) + pending_new)
+    # Закрытие сеансов не ждёт конца батча: чем раньше уйдёт запрос, тем больше
+    # шансов, что он отработает до автозапуска следующей карточки очереди.
+    flush_session_closes(cfg, chat_id, db_path, dry, closes_new)
     if not interrupted:
         # На прерванном проходе settled неполон — лучше подождать следующего, чем
         # разбудить по задаче, ход по которой уже лежит в необработанном хвосте.
