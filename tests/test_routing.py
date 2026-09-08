@@ -713,6 +713,10 @@ check("карточка в очереди -> закрывать без опер�
       "id 3" in poller.compose_text(CFG, poller.ROLE_MANAGER,
                                     ev(id=320, to="review", queue=3), META),
       True)
+check("текст запрещает трогать саму очередь",
+      "queue_remove` не вызывать" in poller.compose_text(
+          CFG, poller.ROLE_MANAGER, ev(id=323, to="review", queue=3), META),
+      True)
 check("одиночная карточка -> только по разрешению оператора",
       "Очередь: нет" in poller.compose_text(
           CFG, poller.ROLE_MANAGER, ev(id=321, to="review", queue=0), META),
