@@ -811,6 +811,59 @@ check("повторное закрытие уже закрытого сеанс�
       ]),
       0)
 
+print("\nавтозапуск очереди ждёт закрытия сеанса, а не таймера:")
+_conn = _sq.connect(_DB)
+_conn.execute("UPDATE sessions SET last_activity_at = '2026-09-05T11:00:00', "
+              "close_requested = NULL WHERE thread_id = 9411")
+_conn.commit()
+_conn.close()
+_now = time.time()
+_qev = lambda **kw: ev(action="move", channel="queue", **kw)
+check("сеанс исполнителя жив -> побудка ждёт",
+      poller.should_defer_queue_autostart(
+          CFG, _qev(id=350, createdon=int(_now) - 120), _now,
+          db_path=_DB, chat_id=-1, thread_id=9411),
+      True)
+
+_conn = _sq.connect(_DB)
+_conn.execute("UPDATE sessions SET close_requested = '2026-09-05T11:00:01' "
+              "WHERE thread_id = 9411")
+_conn.commit()
+_conn.close()
+check("закрытие только запрошено -> побудка всё ещё ждёт",
+      poller.should_defer_queue_autostart(
+          CFG, _qev(id=351, createdon=int(_now) - 120), _now,
+          db_path=_DB, chat_id=-1, thread_id=9411),
+      True)
+
+_conn = _sq.connect(_DB)
+_conn.execute("UPDATE sessions SET last_activity_at = NULL, close_requested = NULL "
+              "WHERE thread_id = 9411")
+_conn.commit()
+_conn.close()
+check("сеанс закрыт -> побудка идёт, не дожидаясь таймера",
+      poller.should_defer_queue_autostart(
+          CFG, _qev(id=352, createdon=int(_now)), _now,
+          db_path=_DB, chat_id=-1, thread_id=9411),
+      False)
+check("потолок ожидания истёк -> побудка идёт даже с живым сеансом",
+      poller.should_defer_queue_autostart(
+          {**CFG, "queue_start_max_wait_seconds": 60},
+          _qev(id=353, createdon=int(_now) - 300), _now,
+          db_path=_DB, chat_id=-1, thread_id=77),
+      False)
+check("сеанса в базе нет -> держать нечего",
+      poller.should_defer_queue_autostart(
+          CFG, _qev(id=354, createdon=int(_now)), _now,
+          db_path=_DB, chat_id=-1, thread_id=4242),
+      False)
+check("топик исполнителя неизвестен -> прежняя задержка по времени",
+      poller.should_defer_queue_autostart(
+          CFG, _qev(id=355, createdon=int(_now)), _now, db_path=_DB, chat_id=-1),
+      True)
+check("execution_thread побеждает дефолтный топик проекта",
+      poller.executor_thread_for(CFG, ev(id=356), META), 9411)
+
 for _p in (_DB, poller.close_pending_path(_CCFG)):
     if os.path.exists(_p):
         os.remove(_p)

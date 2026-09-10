@@ -110,6 +110,11 @@ DEFAULT_COMMENT_WATCHDOG_SECONDS = 1800
 # окно: закрытие сеансов идёт через bot_state.db, воркер бота опрашивает его
 # раз в 2 с, одного такта поллера хватает с запасом.
 DEFAULT_QUEUE_START_DELAY_SECONDS = 20
+# Потолок этой придержки. Основной критерий — факт закрытия сеанса, но заявка на
+# закрытие снимается по close_wait_seconds, а сеанс могли открыть заново руками:
+# без потолка карточка очереди зависла бы навсегда. Истёк — отдаём побудку и
+# пишем об этом в лог.
+DEFAULT_QUEUE_START_MAX_WAIT_SECONDS = 300
 # Сколько ждать освобождения топика, прежде чем закрыть сеанс принудительно.
 # Топик занят — по нему идёт ход агента; убивать его посреди работы нельзя.
 DEFAULT_CLOSE_WAIT_SECONDS = 1800
@@ -785,24 +790,40 @@ def is_queue_autostart(event: dict) -> bool:
     return str(event.get("action") or "") == "move" and str(event.get("channel") or "") == "queue"
 
 
-def should_defer_queue_autostart(cfg: dict, event: dict, now: float | None = None) -> bool:
+def should_defer_queue_autostart(cfg: dict, event: dict, now: float | None = None, *,
+                                 db_path: str | None = None, chat_id: int = 0,
+                                 thread_id: int = 0) -> bool:
     """Придержать автозапуск очереди, пока закрываются сеансы по прошлой карточке.
 
     Событие приходит в ту же секунду, что и `close`, а закрытие сеанса поллер
     только запрашивает — доводит его бот. Отдать побудку сразу значит запустить
     новую задачу в контексте предыдущей, ровно от чего мы и закрываем сеанс.
-    Задержка отсчитывается от времени события, а не от прохода: так она работает
-    и когда `close` и автозапуск разъехались по разным батчам.
+
+    Ждём не таймер, а факт: пока сеанс топика исполнителя жив (или его закрытие
+    только запрошено), побудку держим. Таймера мало — заявка на закрытие ждёт
+    освобождения топика и может висеть минутами, а побудка, отданная раньше, сама
+    делает топик занятым, и закрытие приезжает уже ПОСЛЕ старта новой карточки.
+    Без `thread_id` (нет карты проекта, старый вызов) остаётся прежняя задержка по
+    времени события. Сверху — потолок `queue_start_max_wait_seconds`.
     """
     if not is_queue_autostart(event):
         return False
     createdon = int(event.get("createdon") or 0)
     if createdon <= 0:
         return False
+    waited = (now if now is not None else time.time()) - createdon
+    max_wait = int(cfg.get("queue_start_max_wait_seconds",
+                           DEFAULT_QUEUE_START_MAX_WAIT_SECONDS))
+    if max_wait > 0 and waited >= max_wait:
+        log(f"автозапуск очереди отдан без подтверждённого закрытия сеанса: "
+            f"жду уже {int(waited)}s (потолок {max_wait}s)")
+        return False
+    if db_path and thread_id:
+        return session_open(db_path, chat_id, thread_id)
     delay = int(cfg.get("queue_start_delay_seconds", DEFAULT_QUEUE_START_DELAY_SECONDS))
     if delay <= 0:
         return False
-    return (now if now is not None else time.time()) - createdon < delay
+    return waited < delay
 
 
 def is_start_ack_comment(event: dict) -> bool:
@@ -890,6 +911,32 @@ def topic_busy(db_path: str, chat_id: int, thread_id: int) -> bool:
         log(f"не смог проверить занятость топика {thread_id}: {exc} — считаю занятым")
         return True
     return False
+
+
+def session_open(db_path: str, chat_id: int, thread_id: int) -> bool:
+    """Жив ли сеанс топика (или его закрытие ещё не доведено ботом).
+
+    Закрытым считаем только полностью погашенный сеанс: `last_activity_at IS NULL`
+    и снятый `close_requested` — до этого момента топик ещё отвечает старым
+    контекстом. Ошибка чтения — «открыт»: лучше придержать побудку, потолок
+    ожидания всё равно не даст ей зависнуть.
+    """
+    try:
+        conn = sqlite3.connect(db_path, timeout=15)
+        try:
+            row = conn.execute(
+                "SELECT last_activity_at, close_requested FROM sessions "
+                "WHERE chat_id = ? AND thread_id = ?",
+                (chat_id, thread_id),
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        log(f"не смог проверить сеанс топика {thread_id}: {exc} — считаю открытым")
+        return True
+    if row is None:
+        return False
+    return row[0] is not None or row[1] is not None
 
 
 def request_session_close(db_path: str, chat_id: int, thread_id: int) -> bool:
@@ -1066,6 +1113,15 @@ def is_task_closed(event: dict, meta: dict) -> bool:
     return bool(final) and str(event.get("to") or "").strip() == final
 
 
+def executor_thread_for(cfg: dict, ev: dict, meta: dict) -> int:
+    """Топик, в котором работает исполнитель по этой карточке: временный из
+    `execution_thread`, иначе дефолтный топик проекта. 0 — топика нет."""
+    override, ov_reason, _ = task_override_thread(cfg, ev)
+    if ov_reason != "invalid" and override:
+        return int(override)
+    return int(meta.get("thread") or 0)
+
+
 def schedule_session_closes(cfg: dict, ev: dict, meta: dict) -> list[dict]:
     """
     Заявки на закрытие сеансов обоих участников закрытой карточки.
@@ -1077,10 +1133,7 @@ def schedule_session_closes(cfg: dict, ev: dict, meta: dict) -> list[dict]:
     следующим триггером, уже с чистым контекстом.
     """
     threads: list[dict] = []
-    exec_thread = int(meta.get("thread") or 0)
-    override, ov_reason, _ = task_override_thread(cfg, ev)
-    if ov_reason != "invalid" and override:
-        exec_thread = override
+    exec_thread = executor_thread_for(cfg, ev, meta)
     if exec_thread:
         threads.append({"thread": exec_thread, "who": ROLE_EXECUTOR})
     manager_thread = service_manager_thread(cfg)
@@ -1243,11 +1296,6 @@ def process_once(cfg: dict) -> int:
                     f"задачи/актора в этом же проходе")
                 write_cursor(cfg, ev_id)
                 continue
-            if should_defer_queue_autostart(cfg, ev):
-                log(f"ev#{ev_id}: автозапуск очереди — жду закрытия сеансов по "
-                    f"предыдущей карточке")
-                interrupted = True
-                break
             if is_start_ack_comment(ev):
                 log(f"ev#{ev_id}: технический стартовый ack исполнителя — trigger не нужен")
                 write_cursor(cfg, ev_id)
@@ -1274,6 +1322,17 @@ def process_once(cfg: dict) -> int:
                 elif alert_manager(cfg, ev, alerts):
                     alerts += 1
             else:
+                # Топик исполнителя спрашиваем только у автозапуска очереди:
+                # executor_thread_for ходит в REST за полями задачи, обычному
+                # событию этот запрос не нужен.
+                if is_queue_autostart(ev) and should_defer_queue_autostart(
+                    cfg, ev, db_path=db_path, chat_id=chat_id,
+                    thread_id=executor_thread_for(cfg, ev, meta),
+                ):
+                    log(f"ev#{ev_id}: автозапуск очереди — жду закрытия сеанса "
+                        f"исполнителя по предыдущей карточке")
+                    interrupted = True
+                    break
                 if is_task_closed(ev, meta):
                     # Карточка закрыта: гасим отложенные комментарии по ней и
                     # заказываем закрытие сеансов обоих участников.
